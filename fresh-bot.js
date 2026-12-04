@@ -353,6 +353,98 @@ async function askAdminForApproval(ctx) {
 // ---------------------------------------------------------------------------
 const kb = (rows) => ({ parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: rows } });
 
+// ---------------------------------------------------------------------------
+// 🔍 Pro-X V3 Numbers/OTP — panel ke API endpoints se seedha (koi helper bot
+// nahi: na Hermes, na Hathi). Token sirf env se: PROX_DASHBOARD_TOKEN
+// (fallback DASHBOARD_TOKEN). Token na ho ya endpoint fail ho to card me
+// imaandari se error dikhta hai — kabhi fake number/OTP nahi.
+// ---------------------------------------------------------------------------
+const PROX_BASE_URL = (process.env.PROX_BASE_URL || 'https://prox-panel-v3.onrender.com').replace(/\/+$/, '');
+const proxToken = () => process.env.PROX_DASHBOARD_TOKEN || process.env.DASHBOARD_TOKEN || '';
+
+async function proxGet(path) {
+  const token = proxToken();
+  if (!token) return { ok: false, error: 'token_missing' };
+  try {
+    const res = await fetch(`${PROX_BASE_URL}${path}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(20000),
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch { /* non-JSON body */ }
+    if (!res.ok) return { ok: false, error: `http_${res.status}`, status: res.status, data };
+    return { ok: true, status: res.status, data };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+// Endpoint ka response shape fixed nahi hai — array ya {numbers|items|data|results|phones}
+function proxNumbersList(data) {
+  if (Array.isArray(data)) return data;
+  if (data && typeof data === 'object') {
+    for (const k of ['numbers', 'items', 'data', 'results', 'phones']) {
+      if (Array.isArray(data[k])) return data[k];
+    }
+  }
+  return [];
+}
+
+function proxNumberText(n) {
+  if (typeof n === 'string' || typeof n === 'number') return String(n);
+  if (n && typeof n === 'object') return String(n.number || n.phone || n.mobile || n.msisdn || n.id || '');
+  return '';
+}
+
+function proxOtpText(data) {
+  if (!data) return '';
+  if (typeof data === 'string') return data;
+  if (typeof data === 'object') return String(data.otp || data.code || data.latest_otp || data.message || data.sms || '');
+  return '';
+}
+
+function proxNumbersRows() {
+  return [
+    [{ text: '🔄 Refresh', callback_data: 'prox_refresh', style: 'success' }],
+    [{ text: '↩️ Back', callback_data: 'ap_home', style: 'primary' }],
+  ];
+}
+
+async function proxNumbersCard() {
+  if (!proxToken()) {
+    return {
+      text: section('🔍 PRO-X V3 NUMBERS', [
+        '⚠️ <b>Pro-X v3 token set nahi hai</b>',
+        'Railway me <code>PROX_DASHBOARD_TOKEN</code> env var set karo (Pro-X v3 panel ka dashboard token), phir Refresh dabao.',
+      ].join('\n')),
+      rows: proxNumbersRows(),
+    };
+  }
+  const lines = [];
+  const nums = await proxGet('/api/v1/numbers');
+  if (!nums.ok) {
+    lines.push(`❌ Numbers endpoint error: <code>${esc(nums.error)}</code>${nums.status ? ` (HTTP ${nums.status})` : ''}`);
+  } else {
+    const list = proxNumbersList(nums.data).map(proxNumberText).filter(Boolean);
+    lines.push(`📱 Numbers: <b>${list.length}</b> (Pro-X v3 • /api/v1/numbers • live)`);
+    list.slice(0, 10).forEach((n) => lines.push(`• <code>${esc(n)}</code>`));
+    if (list.length > 10) lines.push(`…aur ${list.length - 10} numbers`);
+    if (!list.length) lines.push('(list khaali hai ya response format samajh nahi aaya)');
+  }
+  const otp = await proxGet('/api/v1/otp/latest');
+  if (!otp.ok) {
+    lines.push(`❌ OTP endpoint error: <code>${esc(otp.error)}</code>${otp.status ? ` (HTTP ${otp.status})` : ''}`);
+  } else {
+    const code = proxOtpText(otp.data);
+    lines.push(code
+      ? `🔑 Latest OTP: <code>${esc(code)}</code> (Pro-X v3 • /api/v1/otp/latest • live)`
+      : '🔑 Latest OTP: — (koi OTP nahi mila)');
+  }
+  lines.push('', sub('Source: Pro-X v3 API endpoints — is flow me koi helper bot (Hermes/Hathi) nahi hai.'));
+  return { text: section('🔍 PRO-X V3 NUMBERS', lines.join('\n')), rows: proxNumbersRows() };
+}
+
 function fmtDuration(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
   const h = Math.floor(s / 3600);
@@ -478,6 +570,7 @@ function summaryCard(snap) {
 const startRows = () => [
   [{ text: '🟡 Gold Drop offer', callback_data: 'gold_drop_offer' }],
   [{ text: '🎟 Code checker', callback_data: 'gold_checker_open' }],
+  [{ text: '🔍 Pro-X V3 Numbers', callback_data: 'prox_numbers' }],
   [{ text: '▶️ START BATCH', callback_data: 'ap_start', style: 'success' }],
   [{ text: '📊 Status', callback_data: 'ap_status' }, { text: '⚙️ Settings', callback_data: 'ap_settings' }],
 ];
@@ -491,6 +584,7 @@ const stopRows = () => [
 const idleRows = () => [
   [{ text: '🟡 Gold Drop offer', callback_data: 'gold_drop_offer' }],
   [{ text: '🎟 Code checker', callback_data: 'gold_checker_open' }],
+  [{ text: '🔍 Pro-X V3 Numbers', callback_data: 'prox_numbers' }],
   [{ text: '▶️ START BATCH', callback_data: 'ap_start', style: 'success' }],
   [{ text: '📊 Status', callback_data: 'ap_status' }, { text: '⚙️ Settings', callback_data: 'ap_settings' }],
 ];
@@ -2667,6 +2761,15 @@ bot.action('ap_home', async (ctx) => {
   const text = startCard();
   await ctx.editMessageText(text, kb(isAutopilotRunning() ? stopRows() : startRows()))
     .catch(async () => { await ctx.reply(text, kb(isAutopilotRunning() ? stopRows() : startRows())).catch(() => {}); });
+});
+
+// 🔍 Pro-X V3 Numbers/OTP — endpoints se live fetch, Refresh se dobara.
+bot.action(['prox_numbers', 'prox_refresh'], async (ctx) => {
+  if (!(await gate(ctx))) return;
+  await ctx.answerCbQuery().catch(() => {});
+  const { text, rows } = await proxNumbersCard();
+  await ctx.editMessageText(text, kb(rows))
+    .catch(async () => { await ctx.reply(text, kb(rows)).catch(() => {}); });
 });
 bot.action(['boss_panel_home', 'prem_get_number'], async (ctx) => {
   if (!(await gate(ctx))) return;
