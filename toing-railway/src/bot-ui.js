@@ -1,26 +1,9 @@
-// ===== Telegram Control Bot UI (Telegraf) — Pure Toing 50-Slot Cluster =====
+// ===== Telegram Control Bot UI (Telegraf) — Firebase OTP Engine =====
 import { Markup } from 'telegraf';
-import QRCode from 'qrcode';
-import { OTP_BOT_PROFILES, OTP_BOT_PROFILE_IDS, normalizeOtpBotProfileId } from './otp-profiles.js';
-import { parseBulkSessionsInput } from './db.js';
-import {
-  formatCodeDeliverySummary,
-  loginInteractiveSession,
-  loginQrSession,
-} from './telegram-slot-client.js';
 import { verifyFirebaseSource } from './firebase-client.js';
 import { REPORT_FILE, REPORT_KEY, formatPresenceReport, parsePresenceReport } from './firebase-presence-report.js';
 import { readTextDocument } from './telegram-text-document.js';
 import { parseCsvList, ZEPTO_DEFAULT_ACCESS_KEY } from './config.js';
-import { ActiveNumbersHarvester } from './harvest-runner.js';
-import { HarvestedOtpRunner } from './harvested-otp-runner.js';
-import { formatHarvestProgress } from './number-harvest.js';
-import {
-  listPoolNumbers as fbListPoolNumbers,
-  scanFreshDevices as fbScanFreshDevices,
-  snapshotSeenOtpState as fbSnapshotSeenOtp,
-  waitForOtpCode as fbWaitForOtpCode,
-} from './firebase-client.js';
 
 function esc(s = '') {
   return String(s ?? '')
@@ -37,7 +20,7 @@ function fmtDuration(sec = 0) {
 }
 
 export function registerBotUi({
-  bot, db, slotManager, otpEngine = null, toingClient, getRuntimeConfig, fetchImpl = fetch,
+  bot, db, otpEngine = null, toingClient, getRuntimeConfig, fetchImpl = fetch,
   // ⚡ Provider registry — Toing / Blinkit. Dono same interface par hain,
   // isliye ek switch se poori pipeline badal jati hai.
   providers = null,
@@ -67,11 +50,12 @@ export function registerBotUi({
     if (name === 'zepto') return 'Zepto Key';
     return 'Toing Keys';
   };
-  const keyCount = (name, snap, cfg) => {
+  const toingStats = () => toingClient?.getStats?.() || {};
+  const keyCount = (name, cfg) => {
     if (name === 'blinkit') return cfg?.blinkitAccessKey ? 1 : 1; // built-in default bhi key hai
     if (name === 'swiggy') return cfg?.swiggyAccessKey ? 1 : 0;
     if (name === 'zepto') return (cfg?.zeptoAccessKey || ZEPTO_DEFAULT_ACCESS_KEY) ? 1 : 0;
-    return snap.toing?.keysCount ?? 0;
+    return toingStats().keysCount ?? 0;
   };
 
   // Key mask — poora key kabhi chat me wapas nahi.
@@ -86,12 +70,8 @@ export function registerBotUi({
     if (!arr.length) return 'not set';
     return arr.map(maskKey).join(', ');
   };
-  // Per-chat interactive state (import prompt / phone login flow / setkey prompt / fb_add prompt)
+  // Per-chat interactive state (setkey prompt / fb_add prompt)
   const chatModes = new Map(); // chatId -> { type: 'import'|'setkey'|'login'|'fb_add', ... }
-
-  // Active Numbers harvest + harvested OTP loop — ek time par ek hi chalega
-  // (OTP bot ka ek hi chat hai, parallel harvest aapas me takra jaayega).
-  const harvestState = { running: false, harvester: null, otpRunner: null, lastResult: null, progress: null, solo: null };
 
   // Purane BLITZ/factory engines hata diye — ab sirf stream-based OTP engine.
   // Purane FirebaseManager se alag: isme lane-per-number 60s wait nahi hota.
@@ -99,16 +79,14 @@ export function registerBotUi({
   // FACTORY = 5-stage parallel pipeline. "already registered" yahan FAIL nahi,
   // ek alag MODE hai (login) — dono se session banta hai.
 
+  // Firebase mode toggle — OTP ab sirf Firebase engine se aata hai
+  // (Telegram OTP-bot slots hata diye gaye).
   async function switchFirebaseMode(enable) {
     const next = Boolean(enable);
-    const wasRunning = Boolean(slotManager.desiredRunning || otpEngine?.running || db.getSetting('running', false));
+    const wasRunning = Boolean(otpEngine?.running || db.getSetting('engineRunning', false));
     db.setSetting('firebaseMode', next);
 
     if (next) {
-      // Turning Firebase Fresh-Only Mode ON -> cleanly stop TG slots if active, then start Firebase if running
-      if (slotManager.desiredRunning || slotManager.getDashboardSnapshot().runningCount > 0) {
-        await slotManager.stopAll({ gracefulMs: 10_000, persistStopped: false });
-      }
       if (wasRunning && otpEngine) {
         const res = await otpEngine.start();
         return { enabled: true, started: Boolean(res?.ok), reason: res?.reason || '' };
@@ -116,16 +94,8 @@ export function registerBotUi({
       return { enabled: true, started: false, reason: '' };
     }
 
-    // Turning Firebase Mode OFF -> stop Firebase cleanly, restore TG slots if running
     if (otpEngine?.running) {
       await otpEngine.stop({ gracefulMs: 8_000 });
-    }
-    if (wasRunning) {
-      const enabledSlots = db.listAccounts({ onlyEnabled: true }).length;
-      if (enabledSlots > 0) {
-        await slotManager.startAll();
-        return { enabled: false, started: true, reason: '' };
-      }
     }
     return { enabled: false, started: false, reason: '' };
   }
@@ -152,7 +122,8 @@ export function registerBotUi({
   // ── Dashboard Builder ──────────────────────────────────────────────────────
   function buildDashboard() {
     const cfg = getRuntimeConfig();
-    const snap = slotManager.getDashboardSnapshot();
+    const t = db.getThroughputStats(Date.now());
+    const d = db.getDeliveryStats();
     const fbSnap = otpEngine ? otpEngine.getSnapshot() : {
       desiredRunning: false,
       running: false,
@@ -172,17 +143,15 @@ export function registerBotUi({
     };
     const fbMode = Boolean(cfg.firebaseMode);
     const presenceLine = formatPresenceReport(db.getSetting(REPORT_KEY));
-    const t = snap.throughput;
-    const d = snap.delivery;
 
-    const isEngineRunning = fbMode ? fbSnap.desiredRunning : snap.desiredRunning;
+    const isEngineRunning = fbSnap.desiredRunning;
     const rateStatus = !isEngineRunning
       ? '⏸ STOPPED'
       : t.rate1m >= cfg.targetAccountsPerMin
         ? '🟢 ON TARGET'
         : t.rate5m >= cfg.targetAccountsPerMin
           ? '🟢 STEADY'
-          : (fbMode ? fbSnap.activeLanes > 0 : snap.runningCount > 0)
+          : fbSnap.activeLanes > 0
             ? '🟡 RUNNING'
             : '🔴 IDLE';
 
@@ -191,56 +160,30 @@ export function registerBotUi({
       .map(([k, c]) => `${k}:${c}`)
       .join(' · ');
 
-    const tgStageLine = Object.entries(snap.stages)
-      .filter(([, c]) => c > 0)
-      .map(([k, c]) => `${k}:${c}`)
-      .join(' · ');
-
-    const lines = fbMode
-      ? [
-        `🔥 <b>TOING PRO — FIREBASE FRESH-ONLY</b>  [${rateStatus}]`,
-        ``,
-        `⚡ <b>Throughput:</b> <code>${t.rate1m}/min</code> (1m) · <code>${t.rate5m}/min</code> (5m) · <code>${t.rate15m}/min</code> (15m)`,
-        `📦 <b>Total Created:</b> <code>${t.totalSessions}</code> (1h: <code>${t.last1h}</code> · run: <code>${fbSnap.createdInRun}</code>) · <b>Cooldown:</b> <code>${t.usedByService?.[activeName()] ?? 0}</code>`,
-        `🚫 <b>Already-Registered Auto-Skip:</b> <b>ON ✅</b> (run skipped: <code>${fbSnap.skippedRegisteredInRun}</code> · 5m: <code>${t.alreadyRegistered5m || 0}</code>)`,
-        `🔍 <b>5m Drops:</b> ⏱ OTP Timeout <code>${t.timeouts5m || 0}</code> · ❌ Fail <code>${(t.sendFails5m || 0) + (t.verifyFails5m || 0) + (t.checkFails5m || 0)}</code>`,
-        ``,
-        `🔥 <b>Saved Firebase databases:</b> <code>${fbSnap.health.total}</code> (🟢 ${fbSnap.health.live} live · ⏳ ${fbSnap.health.quarantined} quar · ⚪ ${fbSnap.health.neverTried} new)`,
-        presenceLine,
-        fbSnap.currentSource
-          ? `📡 <b>Active DB:</b> <code>${esc(fbSnap.currentSource.name)}</code> (${fbSnap.sourceIndex}/${fbSnap.runSourcesTotal}) · Pool: <code>${fbSnap.currentUnseenSize}/${fbSnap.currentPoolSize}</code> · HotQ: <code>${fbSnap.hotQueueSize}</code>`
-          : `📡 <b>Active DB:</b> <i>${fbSnap.desiredRunning ? 'Loading / scanning...' : 'Stopped'}</i>`,
-        `⚡ <b>FB Lanes:</b> <code>${fbSnap.activeLanes}/${cfg.firebaseConcurrency}</code> · <b>FB OTP Timeout:</b> <code>${Math.round(cfg.firebaseOtpTimeoutMs / 1000)}s</code>`,
-        fbStageLine ? `🔄 <b>Stages:</b> <code>${esc(fbStageLine)}</code>` : '',
-        `📤 <b>Delivery Queue:</b> <code>${d.pending}</code> pending · <code>${d.sent}</code> sent · <code>${d.failed}</code> failed`,
-        `🔑 <b>${keyLabel()}:</b> <code>${keyCount(activeName(), snap, cfg)}</code> · <b>HTTP Gate:</b> <code>${snap.toing?.semaphore?.active ?? 0}/${snap.toing?.semaphore?.limit ?? 0}</code> (429: ${snap.toing?.rateLimited429 ?? 0})`,
-      ].filter(Boolean)
-      : [
-        `🌐 <b>TOING PRO — 50-SLOT CLUSTER</b>  [${rateStatus}]`,
-        ``,
-        `⚡ <b>Throughput:</b> <code>${t.rate1m}/min</code> (1m) · <code>${t.rate5m}/min</code> (5m) · <code>${t.rate15m}/min</code> (15m)`,
-        `🎯 <b>Goal:</b> <code>${cfg.targetAccountsPerMin}+ acc/min</code> · <b>Hit Rate (5m):</b> <code>${t.hitRate5m}%</code> · <b>Avg:</b> <code>${t.avgSignupSec}s</code>`,
-        `📦 <b>Total Created:</b> <code>${t.totalSessions}</code> (1h: <code>${t.last1h}</code>) · <b>Cooldown Pool:</b> <code>${t.usedByService?.[activeName()] || 0}</code>`,
-        `🔍 <b>5m Skips/Drops:</b> 🚫 Reg <code>${t.alreadyRegistered5m || 0}</code> · 🔁 Used/Dup <code>${t.duplicateSkips5m || 0}</code> · ⏱ OTP Timeout <code>${t.timeouts5m || 0}</code> · ❌ Fail <code>${(t.sendFails5m || 0) + (t.verifyFails5m || 0) + (t.checkFails5m || 0)}</code>`,
-        ``,
-        `👥 <b>Slots:</b> <code>${snap.totalSlots}/${cfg.maxSlots}</code>  (🟢 ${snap.readyCount} live · ⏳ ${snap.cooldownCount} cool · ⛔ ${snap.deadCount} dead · ⚪ ${snap.disabledCount} off)`,
-        tgStageLine ? `🔄 <b>Stages:</b> <code>${esc(tgStageLine)}</code>` : '',
-        `📤 <b>Delivery Queue:</b> <code>${d.pending}</code> pending · <code>${d.sent}</code> sent · <code>${d.failed}</code> failed`,
-        `🔑 <b>${keyLabel()}:</b> <code>${keyCount(activeName(), snap, cfg)}</code> · <b>HTTP Gate:</b> <code>${snap.toing?.semaphore?.active ?? 0}/${snap.toing?.semaphore?.limit ?? 0}</code> (429: ${snap.toing?.rateLimited429 ?? 0})`,
-        `🤖 <b>OTP Bot:</b> <code>${esc(cfg.defaultOtpBot)}</code> · <b>OTP Timeout:</b> <code>${Math.round(cfg.otpTimeoutMs / 1000)}s</code> · <b>Filter:</b> <code>${cfg.skipRegistered === true ? 'Fresh Only' : 'All Numbers ✅'}</code>`,
-        `🔥 <b>Firebase Fresh-Only Mode:</b> <code>OFF</code> (${fbSnap.health.total} saved databases)`,
-        presenceLine,
-      ].filter(Boolean);
+    const lines = [
+      `🔥 <b>TOING PRO — FIREBASE FRESH-ONLY</b>  [${rateStatus}]`,
+      ``,
+      `⚡ <b>Throughput:</b> <code>${t.rate1m}/min</code> (1m) · <code>${t.rate5m}/min</code> (5m) · <code>${t.rate15m}/min</code> (15m)`,
+      `📦 <b>Total Created:</b> <code>${t.totalSessions}</code> (1h: <code>${t.last1h}</code> · run: <code>${fbSnap.createdInRun}</code>) · <b>Cooldown:</b> <code>${t.usedByService?.[activeName()] ?? 0}</code>`,
+      `🚫 <b>Already-Registered Auto-Skip:</b> <b>ON ✅</b> (run skipped: <code>${fbSnap.skippedRegisteredInRun}</code> · 5m: <code>${t.alreadyRegistered5m || 0}</code>)`,
+      `🔍 <b>5m Drops:</b> ⏱ OTP Timeout <code>${t.timeouts5m || 0}</code> · ❌ Fail <code>${(t.sendFails5m || 0) + (t.verifyFails5m || 0) + (t.checkFails5m || 0)}</code>`,
+      ``,
+      `🔥 <b>Saved Firebase databases:</b> <code>${fbSnap.health.total}</code> (🟢 ${fbSnap.health.live} live · ⏳ ${fbSnap.health.quarantined} quar · ⚪ ${fbSnap.health.neverTried} new)`,
+      presenceLine,
+      fbSnap.currentSource
+        ? `📡 <b>Active DB:</b> <code>${esc(fbSnap.currentSource.name)}</code> (${fbSnap.sourceIndex}/${fbSnap.runSourcesTotal}) · Pool: <code>${fbSnap.currentUnseenSize}/${fbSnap.currentPoolSize}</code> · HotQ: <code>${fbSnap.hotQueueSize}</code>`
+        : `📡 <b>Active DB:</b> <i>${fbSnap.desiredRunning ? 'Loading / scanning...' : 'Stopped'}</i>`,
+      `⚡ <b>FB Lanes:</b> <code>${fbSnap.activeLanes}/${cfg.firebaseConcurrency}</code> · <b>FB OTP Timeout:</b> <code>${Math.round(cfg.firebaseOtpTimeoutMs / 1000)}s</code>`,
+      fbStageLine ? `🔄 <b>Stages:</b> <code>${esc(fbStageLine)}</code>` : '',
+      `📤 <b>Delivery Queue:</b> <code>${d.pending}</code> pending · <code>${d.sent}</code> sent · <code>${d.failed}</code> failed`,
+      `🔑 <b>${keyLabel()}:</b> <code>${keyCount(activeName(), cfg)}</code> · <b>HTTP Gate:</b> <code>${toingStats().semaphore?.active ?? 0}/${toingStats().semaphore?.limit ?? 0}</code> (429: ${toingStats().rateLimited429 ?? 0})`,
+    ].filter(Boolean);
 
     const rows = [
       [
-        fbMode
-          ? (fbSnap.desiredRunning
-            ? Markup.button.callback('🛑 STOP FIREBASE', 'act_fb_stop')
-            : Markup.button.callback('🚀 START FIREBASE', 'act_fb_start'))
-          : (snap.desiredRunning
-            ? Markup.button.callback('🛑 STOP ALL', 'act_stop_all')
-            : Markup.button.callback('🚀 START ALL', 'act_start_all')),
+        fbSnap.desiredRunning
+          ? Markup.button.callback('🛑 STOP FIREBASE', 'act_fb_stop')
+          : Markup.button.callback('🚀 START FIREBASE', 'act_fb_start'),
         Markup.button.callback('🔄 Refresh', 'act_dash'),
       ],
       [
@@ -253,23 +196,12 @@ export function registerBotUi({
         Markup.button.callback(providerLabel(), 'provider_panel'),
       ],
       [
-        Markup.button.callback(`👥 Slots (${snap.totalSlots}/${cfg.maxSlots})`, 'slots_page_1'),
-        Markup.button.callback('📥 Bulk Import', 'act_import'),
-      ],
-      [
-        Markup.button.callback('📱 Add via Phone', 'act_add_phone'),
-        Markup.button.callback('📷 Add via QR', 'act_add_qr'),
-      ],
-      [
         Markup.button.callback('⚙️ Settings', 'act_settings'),
         Markup.button.callback('📦 Export Last 50', 'act_export_50'),
       ],
       [
         Markup.button.callback('📜 Number Log', 'act_logs'),
         Markup.button.callback('🧊 Cooldowns', 'act_cooldowns'),
-      ],
-      [
-        Markup.button.callback('♻️ Reset Health', 'act_reset_health'),
       ],
     ];
 
@@ -289,114 +221,6 @@ export function registerBotUi({
       }
     }
     await ctx.reply(text, extra).catch(() => {});
-  }
-
-  // ── Paginated Slots View ───────────────────────────────────────────────────
-  function buildSlotsPage(page = 1) {
-    const snap = slotManager.getDashboardSnapshot();
-    const perPage = 10;
-    const totalPages = Math.max(1, Math.ceil(snap.slots.length / perPage));
-    const cur = Math.min(totalPages, Math.max(1, Number(page) || 1));
-    const slice = snap.slots.slice((cur - 1) * perPage, cur * perPage);
-
-    const lines = [
-      `👥 <b>SPARE TG SLOTS</b> — Page ${cur}/${totalPages} (${snap.slots.length} total)`,
-      '',
-    ];
-    if (!slice.length) {
-      lines.push('<i>Abhi koi spare Telegram account added nahi hai.</i>');
-      lines.push('👉 <b>Bulk Import</b> ya <b>Add via Phone</b> se add karo.');
-    } else {
-      for (const s of slice) {
-        const icon = !s.enabled
-          ? '⚪'
-          : s.healthStatus === 'dead'
-            ? '⛔'
-            : s.stage === 'cooldown' || s.cooldownLeftSec > 0
-              ? '⏳'
-              : s.running
-                ? '🟢'
-                : '🟡';
-        const botEmoji = OTP_BOT_PROFILES[s.otpBot]?.emoji || '📨';
-        const extraInfo = s.cooldownLeftSec > 0
-          ? `cool ${fmtDuration(s.cooldownLeftSec)}`
-          : s.currentPhone
-            ? `${s.stage} ${s.currentPhone.slice(-4)}`
-            : s.stage;
-        lines.push(`${icon} <b>#${s.slotNo}</b> ${esc(s.label)} ${botEmoji} · <code>${esc(extraInfo)}</code> · ✅ ${s.totalCreated}`);
-      }
-    }
-
-    const rows = [];
-    // 2 slot buttons per row for fast tap-to-manage
-    for (let i = 0; i < slice.length; i += 2) {
-      const pair = slice.slice(i, i + 2).map((s) =>
-        Markup.button.callback(`#${s.slotNo} ${s.label.slice(0, 12)}`, `slot_view_${s.id}_${cur}`)
-      );
-      rows.push(pair);
-    }
-
-    const nav = [];
-    if (cur > 1) nav.push(Markup.button.callback('⬅️ Prev', `slots_page_${cur - 1}`));
-    nav.push(Markup.button.callback('🔄', `slots_page_${cur}`));
-    if (cur < totalPages) nav.push(Markup.button.callback('Next ➡️', `slots_page_${cur + 1}`));
-    rows.push(nav);
-    rows.push([
-      Markup.button.callback('📥 Bulk Import', 'act_import'),
-      Markup.button.callback('🏠 Dashboard', 'act_dash'),
-    ]);
-
-    return {
-      text: lines.join('\n'),
-      extra: { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) },
-    };
-  }
-
-  function buildSlotDetail(accountId, backPage = 1) {
-    const snap = slotManager.getDashboardSnapshot();
-    const s = snap.slots.find((x) => x.id === Number(accountId));
-    if (!s) {
-      return {
-        text: '❌ Slot nahi mila.',
-        extra: { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back', `slots_page_${backPage}`)]]) },
-      };
-    }
-
-    const lines = [
-      `🎛 <b>SLOT #${s.slotNo} — ${esc(s.label)}</b>`,
-      s.tgUserLabel ? `👤 TG: <code>${esc(s.tgUserLabel)}</code>` : '',
-      `⚡ Status: <b>${s.running ? 'RUNNING' : 'STOPPED'}</b> · Enabled: <b>${s.enabled ? 'YES' : 'NO'}</b>`,
-      `🔄 Stage: <code>${esc(s.stage)}</code> (${s.stageAgeSec}s) ${s.currentPhone ? `· 📱 <code>${s.currentPhone}</code>` : ''}`,
-      `🩺 Health: <code>${esc(s.healthStatus)}</code> ${s.cooldownLeftSec > 0 ? `(⏳ ${fmtDuration(s.cooldownLeftSec)})` : ''}`,
-      `🤖 OTP Bot: <b>${esc(OTP_BOT_PROFILES[s.otpBot]?.uiLabel || s.otpBot)}</b>`,
-      `📊 Created: <code>${s.totalCreated}</code> (this run: <code>${s.createdInRun}</code>) · Attempts: <code>${s.totalAttempts}</code>`,
-      s.lastError ? `⚠️ Last error: <code>${esc(s.lastError)}</code>` : '',
-    ].filter(Boolean);
-
-    const botButtons = OTP_BOT_PROFILE_IDS.map((pid) => {
-      const p = OTP_BOT_PROFILES[pid];
-      const mark = s.otpBot === pid ? '✅ ' : '';
-      return Markup.button.callback(`${mark}${p.emoji} ${p.label}`, `slot_bot_${s.id}_${pid}_${backPage}`);
-    });
-
-    const rows = [
-      [
-        s.running
-          ? Markup.button.callback('⏹ Stop Slot', `slot_stop_${s.id}_${backPage}`)
-          : Markup.button.callback('▶️ Start Slot', `slot_start_${s.id}_${backPage}`),
-        Markup.button.callback('♻️ Reset Health', `slot_reset_${s.id}_${backPage}`),
-      ],
-      botButtons,
-      [
-        Markup.button.callback('🗑 Delete Slot', `slot_del_${s.id}_${backPage}`),
-        Markup.button.callback('⬅️ Back', `slots_page_${backPage}`),
-      ],
-    ];
-
-    return {
-      text: lines.join('\n'),
-      extra: { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) },
-    };
   }
 
   // ── Number Log View (Exact Reason For Every Number) ───────────────────────
@@ -461,8 +285,6 @@ export function registerBotUi({
   function buildCooldownsView({ confirmAll = false } = {}) {
     const svc = activeName();
     const bd = db.getCooldownBreakdown(Date.now(), { service: svc });
-    const snap = slotManager.getDashboardSnapshot();
-    const coolSlots = snap.slots.filter((s) => s.cooldownLeftSec > 0 || s.stage === 'cooldown');
     const tempCount = (bd.otp_timeout_cool || 0) + (bd.send_otp_blocked || 0);
 
     const lines = [
@@ -478,11 +300,6 @@ export function registerBotUi({
       `• 🛑 <b>send_otp_blocked</b> (limit, 2h): <code>${bd.send_otp_blocked || 0}</code>`,
       `• ❌ <b>engine_fail</b> (10m): <code>${bd.engine_fail || 0}</code>`,
       bd.other ? `• 🔹 <b>other</b>: <code>${bd.other}</code>` : '',
-      ``,
-      `🤖 <b>Slot Telegram Cooldown (FLOOD_WAIT): <code>${coolSlots.length}</code> slot(s)</b>`,
-      coolSlots.length
-        ? coolSlots.slice(0, 8).map((s) => `• Slot <b>#${s.slotNo}</b>: ⏳ <code>${fmtDuration(s.cooldownLeftSec)}</code>`).join('\n')
-        : `• <i>Sabhi slots fresh hain — koi TG FLOOD_WAIT nahi!</i>`,
     ].filter(Boolean);
 
     // Koi service-switch button nahi — panel sirf active provider ka hai.
@@ -494,7 +311,6 @@ export function registerBotUi({
       ],
       [
         Markup.button.callback(`📦 Clear Seed (${bd.seed || 0})`, 'cool_clear_seed'),
-        Markup.button.callback('♻️ Reset Slot TG Health', 'act_reset_health'),
       ],
       confirmAll
         ? [
@@ -547,7 +363,7 @@ export function registerBotUi({
     const lines = [
       `🔥 <b>FIREBASE FRESH-ONLY REGISTRATION</b>`,
       ``,
-      `🔘 <b>Firebase Mode:</b> <b>${fbMode ? 'ON ✅ (Active)' : 'OFF (Telegram OTP Bots Active)'}</b>`,
+      `🔘 <b>Firebase Mode:</b> <b>${fbMode ? 'ON ✅ (Active)' : 'OFF'}</b>`,
       `🚫 <b>Already-Registered Rule:</b> <b>Hamesha SKIP ✅</b> (sirf FRESH <code>is_new=true</code> par OTP &amp; signup)`,
       `⚡ <b>Engine:</b> <b>${fbSnap.desiredRunning ? `RUNNING (${fbSnap.activeLanes}/${cfg.firebaseConcurrency} lanes)` : 'STOPPED'}</b> · <b>FB OTP:</b> <code>${Math.round((cfg.firebaseOtpProbeMs ?? 25_000) / 1000)}s probe</code> → <code>${Math.round(cfg.firebaseOtpTimeoutMs / 1000)}s</code> (jo DB OTP de chuka hai uske liye full wait)`,
       stageStr ? `🔄 <b>Stages:</b> <code>${esc(stageStr)}</code>` : '',
@@ -711,21 +527,13 @@ export function registerBotUi({
   // ── Settings View ──────────────────────────────────────────────────────────
   function buildSettingsView() {
     const cfg = getRuntimeConfig();
-    const accounts = db.listAccounts({ includeSession: false });
     const fbHealth = db.getFirebaseHealthSummary();
-    const botDist = { hathi: 0, hermes: 0, chauhan: 0 };
-    for (const acc of accounts) {
-      const pid = normalizeOtpBotProfileId(acc.otpBotProfile);
-      botDist[pid] = (botDist[pid] || 0) + 1;
-    }
     const maskedKeys = cfg.toingAccessKeys.map((k) => k.length > 8 ? `${k.slice(0, 6)}…${k.slice(-4)}` : k).join(', ');
     const lines = [
-      `⚙️ <b>TOING CLUSTER SETTINGS</b>`,
+      `⚙️ <b>TOING SETTINGS</b>`,
       ``,
       `🔥 Firebase Fresh-Only Mode: <b>${cfg.firebaseMode ? `ON ✅ (${fbHealth.total} DBs, Already-Reg AUTO SKIP)` : `OFF (${fbHealth.total} DBs ready)`}</b>`,
       `🆕 TG Bot Skip Registered: <b>${cfg.skipRegistered === true ? 'ON (Fresh Only)' : 'OFF ✅ (New + Registered Sab Par OTP)'}</b>`,
-      `🤖 Default OTP Bot: <code>${esc(cfg.defaultOtpBot)}</code> (🐘 ${botDist.hathi} | 📨 ${botDist.hermes} | 🔐 ${botDist.chauhan})`,
-      `🔁 Auto-Failover & Pool Rotate: <b>${cfg.autoFailoverBots ? `ON (every ${cfg.poolRotateThreshold || 12} skips)` : 'OFF'}</b>`,
       `⏱ OTP Fast-Fail Timeout: <code>${Math.round(cfg.otpTimeoutMs / 1000)}s</code> (FB: <code>${Math.round(cfg.firebaseOtpTimeoutMs / 1000)}s</code>)`,
       `🚦 Toing HTTP Concurrency: <code>${cfg.toingHttpConcurrency}</code>`,
       `🔑 API Keys — ${activeName() === 'blinkit' ? 'Blinkit' : (activeName() === 'zepto' ? 'Zepto' : 'Toing')}: <code>${esc(
@@ -742,7 +550,6 @@ export function registerBotUi({
       `• <code>/enginestop</code> — 🛑 Turant rok do`,
       `• <code>/cooldowns</code> — Cooldown breakdown &amp; clear controls`,
       `• <code>/logs</code> — Har number ka skip/drop/success exact reason dekho`,
-      `• <code>/spreadbots</code> — Saare slots ko 3 OTP bots me equally spread karo`,
       `• <code>/setkey</code> — 🔑 <b>API Keys</b> panel (Toing / Blinkit / Zepto choos ke key set karo)`,
       `• <code>/setkey blinkit BLKP-...</code> · <code>/setkey zepto ZPT-...</code> · <code>/setkey toing TNG-...</code>`,
       `• <code>/session 9876543210</code> — Fetch saved .json by phone`,
@@ -762,12 +569,6 @@ export function registerBotUi({
           `🆕 Skip Registered: ${cfg.skipRegistered === true ? 'ON' : 'OFF ✅'}`,
           'cfg_toggle_skip_reg'
         ),
-        Markup.button.callback('🔀 Spread 3 Bots', 'cfg_spread_bots'),
-      ],
-      [
-        Markup.button.callback('🐘 All → Hathi', 'cfg_allbot_hathi'),
-        Markup.button.callback('📨 All → Hermes', 'cfg_allbot_hermes'),
-        Markup.button.callback('🔐 All → HardX', 'cfg_allbot_chauhan'),
       ],
       [
         Markup.button.callback(`⏱ 20s`, 'cfg_otp_20000'),
@@ -782,7 +583,6 @@ export function registerBotUi({
         Markup.button.callback('🚦 HTTP 40', 'cfg_http_40'),
       ],
       [
-        Markup.button.callback(`🔁 Failover: ${cfg.autoFailoverBots ? 'ON' : 'OFF'}`, 'cfg_toggle_failover'),
         Markup.button.callback(`🔄 AutoResume: ${cfg.autoResume ? 'ON' : 'OFF'}`, 'cfg_toggle_resume'),
       ],
       [
@@ -936,17 +736,6 @@ export function registerBotUi({
   // Panel ka maqsad: ek nazar me dikhe ki kaun SENDING me hai, kaun RECEIVING
   // me, kaun EXPORTING me — sab ek saath.
 
-  function stageLine(label, list, max = 4) {
-    if (!list?.length) return `${label} <code>0</code>`;
-    const shown = list.slice(0, max).map((e) => {
-      const mode = e.mode === 'login' ? '🔑' : e.mode === 'signup' ? '🆕' : '❔';
-      return `${mode}<code>${String(e.phone).slice(-4)}</code>·${e.ageSec}s`;
-    }).join(' ');
-    const more = list.length > max ? ` +${list.length - max}` : '';
-    return `${label} <b>${list.length}</b>  ${shown}${more}`;
-  }
-
-  // ═══════════════════════════════════════════════════════════════════════
   // 🏭 OTP ENGINE — stream based (purane factory/blitz hata diye)
   // ═══════════════════════════════════════════════════════════════════════
   function buildEnginePanel() {
@@ -981,7 +770,6 @@ export function registerBotUi({
     const st = snap.stats;
     const c = snap.counts;
     const hub = snap.hub || {};
-    const slotSnap = slotManager.getDashboardSnapshot();
 
     lines.push(
       snap.running ? '🟢 <b>RUNNING</b>' : '⚪️ <b>STOPPED</b>',
@@ -1001,11 +789,7 @@ export function registerBotUi({
       `📨 events ${hub.events || 0} · 🧾 messages ${hub.messages || 0} · 🔑 codes ${hub.codes || 0}`,
       `✅ matched ${hub.matched || 0} · ⏳ waiting ${hub.waiting || 0}`,
       '',
-      // Dono pipeline alag hain — slots ki halat yahan bhi dikhni chahiye.
-      `👥 <b>SLOTS</b> — ${slotSnap.runningCount || 0} chal rahe / ${slotSnap.totalSlots || 0} (🟢 ${slotSnap.readyCount || 0} · ⏳ ${slotSnap.cooldownCount || 0} · ⛔ ${slotSnap.deadCount || 0})`,
-      `🕐 slots se JSON — 1h: <b>${slotSnap.throughput?.last1h ?? 0}</b> · run: <b>${slotSnap.createdInRun ?? 0}</b>`,
-      '',
-      `📊 <b>TOTAL JSON</b> (engine + slots): <b>${(st.exported || 0) + (slotSnap.createdInRun || 0)}</b>`,
+      `📊 <b>TOTAL JSON</b> (engine): <b>${st.exported || 0}</b>`,
       `⏭ already-registered skip: <b>${st.skipped || 0}</b>`,
       '',
       `⚠️ fails: send ${st.sendFails} · verify ${st.verifyFails} · export ${st.exportFails} · OTP timeout ${st.otpTimeouts}`,
@@ -1140,219 +924,14 @@ export function registerBotUi({
   }
 
 
-  // ── Active Numbers harvest (OTP bot panel se 3000+ numbers) ────────────────
-  function harvestOwnerSlot() {
-    // Harvest ke liye ek connected slot chahiye (uska Telegram session OTP bot
-    // se baat karega). Pehla healthy slot lete hain.
-    const slots = slotManager?.getSlots ? slotManager.getSlots() : [];
-    const ready = slots.find((s) => s.client && s.account?.enabled);
-    return ready?.client || null;
-  }
-
-  // Worker ko pause kiye bina harvest shuru karna hi wo bug tha jisme worker
-  // harvest ke dauran "NEW NUMBER" tap karta rehta tha. Ab har run isi se
-  // guzarta hai; `finally` me release hota hai.
-  async function withSoloSession(reason, fn) {
-    const solo = beginSoloSession(reason);
-    if (!solo.client) {
-      await fn(null, solo);
-      return;
-    }
-    await solo.acquire();
-    try {
-      return await fn(solo.client, solo);
-    } finally {
-      solo.release();
-    }
-  }
-
-  // Harvest/OTP chalane se pehle us slot ka worker PAUSE karo aur client ko
-  // solo hold me lo. Warna worker usi Telegram session par chupke se
-  // "NEW NUMBER" tap karta rehta hai (production bug).
-  function beginSoloSession(reason = 'harvest') {
-    const slots = slotManager?.getSlots ? slotManager.getSlots() : [];
-    const target = slots.find((s) => s.client && s.account?.enabled) || slots.find((s) => s.client);
-    const client = target?.client || null;
-    const pausedWorkers = [];
-    if (target) {
-      for (const worker of slotManager?.workers?.values?.() || []) {
-        if (!worker || worker === target.worker) continue;
-        // Sirf isi account ka worker pause karo — baaki slots chalte rahenge.
-        if (Number(worker.account?.id) !== Number(target.account?.id)) continue;
-        try { worker.pause(reason); pausedWorkers.push(worker); } catch {}
-      }
-    }
-    return {
-      client,
-      slot: target || null,
-      pausedWorkers,
-      async acquire() {
-        if (client?._acquireSolo) await client._acquireSolo(reason);
-      },
-      release() {
-        if (client?._releaseSolo) { try { client._releaseSolo(); } catch {} }
-        for (const worker of pausedWorkers) { try { worker.resume(); } catch {} }
-      },
-    };
-  }
-
-  function buildHarvestPanel() {
-    const sum = db.getHarvestSummary();
-    const last = sum.lastHarvestAt
-      ? new Date(sum.lastHarvestAt).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
-      : 'kabhi nahi';
-    const b = sum.byStatus || {};
-    const lines = [
-      `📱 <b>ACTIVE NUMBERS HARVEST</b>`,
-      ``,
-      `🗄 <b>Pool (harvested numbers):</b> <code>${sum.total}</code> total`,
-      `• 🟢 pool (try pending): <code>${b.pool || 0}</code>`,
-      `• ✅ done (OTP mila): <code>${b.done || 0}</code>`,
-      `• ⏱ otp_fail: <code>${b.otp_fail || 0}</code>`,
-      `• 🚫 cooldown_skip: <code>${b.cooldown_skip || 0}</code>`,
-      `🕒 Last harvest: <code>${esc(last)}</code>`,
-      harvestState.running
-        ? `⏳ <b>Chal raha hai:</b> <code>${esc(formatHarvestProgress(harvestState.progress || {}))}</code>`
-        : '',
-      harvestState.lastResult
-        ? `📊 <b>Last run:</b> ${esc(harvestState.lastResult)}`
-        : '',
-      ``,
-      `<i>Harvest OTP bot ke "Active Numbers" panel se paginated list padhta hai (arrow se aage), cooldown waale numbers skip karta hai, aur baaki DB me save karta hai.</i>`,
-    ].filter(Boolean);
-    return {
-      text: lines.join('\n'),
-      extra: {
-        parse_mode: 'HTML',
-        ...Markup.inlineKeyboard([
-          [Markup.button.callback(harvestState.running ? '⏳ Harvest chal raha hai…' : '🚀 Start Harvest', 'harvest_start')],
-          [Markup.button.callback('🔁 OTP Try (15s each)', 'harvest_otp_run'), Markup.button.callback('🔄 Refresh', 'harvest_panel')],
-          [Markup.button.callback('🗑 Clear otp_fail', 'harvest_clear_fail'), Markup.button.callback('🗑 Clear ALL pool', 'harvest_clear_all_ask')],
-          [Markup.button.callback('🏠 Dashboard', 'act_dash')],
-        ]),
-      },
-    };
-  }
-
-  async function runHarvest(ctx) {
-    if (harvestState.running) {
-      await ctx.reply('⏳ Harvest pehle se chal raha hai — khatam hone do (/harveststop se rok sakte ho).');
-      return;
-    }
-    const client = harvestOwnerSlot();
-    if (!client) {
-      await ctx.reply('❌ Koi connected slot nahi mila. Pehle /slots se ek account add/connect karo — harvest usi Telegram session se OTP bot padhega.');
-      return;
-    }
-    harvestState.running = true;
-    harvestState.progress = { page: 0, fetched: 0, kept: 0, filtered: 0 };
-    await ctx.reply([
-      '🚀 <b>Harvest shuru</b>',
-      '',
-      '⏸ Us slot ka worker <b>pause</b> kar diya hai — harvest ke dauran koi NEW NUMBER / OTP tap nahi hoga.',
-      'Ab: /start → <b>📊 ACTIVE NUMBERS</b> → phir ▶️ se page-by-page poora list.',
-      'Poora hone par yahin report aa jayegi. Rokna ho to /harveststop.',
-    ].join('\n'), { parse_mode: 'HTML' });
-
-    const harvester = new ActiveNumbersHarvester({
-      db,
-      slotClient: client,
-      logger: console,
-      shouldAbort: () => !harvestState.running,
-      service: activeName(),
-    });
-    harvestState.harvester = harvester;
-
-    // Panel ko live progress dikhane ke liye periodic edit
-    const tick = setInterval(() => {
-      harvestState.progress = { ...harvester.progress };
-    }, 2000).unref?.() || setInterval(() => { harvestState.progress = { ...harvester.progress }; }, 2000);
-
-    // SLOT SOLO: harvest ke poore dauran worker paused + client reserved.
-    const solo = beginSoloSession('harvest');
-    harvestState.solo = solo;
-    await solo.acquire();
-    try {
-      const res = await harvester.run({ sourceLabel: client.profile?.id || 'hathi' });
-      harvestState.lastResult = res.ok
-        ? `${res.pages} page · ${res.fetched} numbers · ${res.kept} pool me · ${res.filtered} cooldown skip`
-        : `❌ ${res.error}`;
-      await ctx.reply([
-        res.ok ? '✅ <b>Harvest complete!</b>' : '❌ <b>Harvest fail</b>',
-        res.ok
-          ? `📄 Pages padhe: <code>${res.pages}</code>\n🔢 Unique numbers: <code>${res.fetched}</code>\n✅ Pool me saved: <code>${res.kept}</code>\n🚫 Cooldown skip: <code>${res.filtered}</code>\n🗄 DB total: <code>${res.totalInDb}</code>`
-          : `⚠️ ${esc(res.error)}`,
-        res.ok ? '\nAb 🔁 <b>OTP Try</b> dabao — har number par /start → search → send OTP → 15s wait chalega.' : '',
-      ].filter(Boolean).join('\n'), { parse_mode: 'HTML' });
-    } catch (err) {
-      harvestState.lastResult = `❌ ${String(err?.message || err).slice(0, 120)}`;
-      await ctx.reply(`❌ Harvest error: <code>${esc(String(err?.message || err).slice(0, 200))}</code>`, { parse_mode: 'HTML' });
-    } finally {
-      clearInterval(tick);
-      solo.release();
-      if (harvestState.solo === solo) harvestState.solo = null;
-      harvestState.running = false;
-      harvestState.harvester = null;
-      harvestState.progress = null;
-    }
-  }
-
-  async function runHarvestedOtp(ctx, { limit = 0 } = {}) {
-    if (harvestState.running) {
-      await ctx.reply('⏳ Ek process pehle se chal raha hai — pehle use khatam hone do.');
-      return;
-    }
-    const pool = db.listHarvestedPool({ limit: limit > 0 ? limit : 1, service: activeName() });
-    if (!pool.length) {
-      await ctx.reply('📭 Pool khali hai — pehle 🚀 Start Harvest karo (ya cooldown clear karo taaki numbers wapas pool me aayein).');
-      return;
-    }
-    const client = harvestOwnerSlot();
-    if (!client) {
-      await ctx.reply('❌ Koi connected slot nahi mila — OTP try ke liye ek connected Telegram account chahiye.');
-      return;
-    }
-    harvestState.running = true;
-    const solo = beginSoloSession('harvest_otp');
-    harvestState.solo = solo;
-    await solo.acquire();
-    await ctx.reply(`🔁 OTP try shuru (${limit > 0 ? limit : 'saare'} numbers, har ek par 15s). Worker paused hai — koi NEW NUMBER tap nahi hoga. /harveststop se rok sakte ho.`);
-
-    const runner = new HarvestedOtpRunner({
-      db,
-      slotClient: client,
-      logger: console,
-      otpTimeoutMs: Number(getRuntimeConfig().harvestOtpTimeoutMs) || 15_000,
-      shouldAbort: () => !harvestState.running,
-      service: activeName(),
-    });
-    harvestState.otpRunner = runner;
-    try {
-      const res = await runner.run({ limit });
-      harvestState.lastResult = `OTP try: ✅ ${res.succeeded} · ⏱ ${res.timedOut} · ⚠️ ${res.failed}`;
-      await ctx.reply([
-        '📊 <b>OTP try complete</b>',
-        `✅ OTP mila: <code>${res.succeeded}</code>`,
-        `⏱ Timeout (15s): <code>${res.timedOut}</code>`,
-        `⚠️ Error: <code>${res.failed}</code>`,
-        `🔢 Tried: <code>${res.tried}</code>`,
-      ].join('\n'), { parse_mode: 'HTML' });
-    } finally {
-      solo.release();
-      if (harvestState.solo === solo) harvestState.solo = null;
-      harvestState.running = false;
-      harvestState.otpRunner = null;
-    }
-  }
-
   // ── FACTORY commands & actions ───────────────────────────────────────────
   // ── 🏭 ENGINE commands ───────────────────────────────────────────────────
   // ══════════════════════════════════════════════════════════════════════
   // ⚡ PROVIDER SWITCH — Toing / Blinkit Pro
   // ══════════════════════════════════════════════════════════════════════
   // Dono providers ek hi interface par hain (checkMobile / sendOtp /
-  // verifyOtp / exportAccount), isliye switch karte hi engine aur slots
-  // dono usi provider par chale jate hain. Engine restart ki zaroorat nahi.
+  // verifyOtp / exportAccount), isliye switch karte hi engine usi provider
+  // par chala jata hai. Engine restart ki zaroorat nahi.
   function buildProviderPanel() {
     const cur = activeName();
     const cfg = getRuntimeConfig();
@@ -1391,7 +970,7 @@ export function registerBotUi({
           '   • Fast Python asyncio + httpx worker + IN Residential Proxies',
           `   • Proxies: <code>${(cfg.flipkartProxies || []).length}</code> configured`,
           '',
-          '📦 Numbers: <b>Firebase / Telegram slots</b> · OTP: <b>Stream</b>',
+          '📦 Numbers: <b>Firebase panels</b> · OTP: <b>Firebase stream</b>',
           '🧊 Cooldown: <b>Flipkart ka apna alag</b>',
         ]
         : cur === 'swiggy'
@@ -1403,7 +982,7 @@ export function registerBotUi({
             `   • Key: <code>${esc(maskKey(cfg.swiggyAccessKey))}</code>`,
             '   • Already registered = <b>Login → Delete OTP → Delete → Fresh Login OTP</b> 🔄',
             '',
-            '📦 Numbers: <b>Firebase / Telegram slots</b> · OTP: <b>Stream</b>',
+            '📦 Numbers: <b>Firebase panels</b> · OTP: <b>Firebase stream</b>',
             '🧊 Cooldown: <b>Swiggy ka apna alag</b>',
           ]
           : [
@@ -1494,7 +1073,7 @@ export function registerBotUi({
               ? '⏭ Already registered number <b>default skip</b> hoga (OTP nahi bhejega).'
               : '🔑 Already registered number login mode me chalega.',
       '',
-      '📊 <code>/engine</code> — dono pipelines live',
+      '📊 <code>/engine</code> — Firebase OTP engine live',
     ].join('\n'), { parse_mode: 'HTML' }).catch(() => {});
     return true;
   }
@@ -1631,66 +1210,6 @@ export function registerBotUi({
   });
 
 
-  bot.command(['harvest', 'pool', 'active'], async (ctx) => {
-    const { text, extra } = buildHarvestPanel();
-    await ctx.reply(text, extra);
-  });
-
-  bot.command('harveststop', async (ctx) => {
-    if (!harvestState.running) {
-      await ctx.reply('ℹ️ Koi harvest/OTP process nahi chal raha.');
-      return;
-    }
-    // Turant flag girao: har loop iteration aur har click se pehle check hota hai.
-    harvestState.running = false;
-    try { harvestState.harvester?.stop(); } catch {}
-    try { harvestState.otpRunner?.stop(); } catch {}
-    // Slot turant wapas worker ko do — ab koi NEW NUMBER tap nahi hoga.
-    try { harvestState.solo?.release?.(); } catch {}
-    await ctx.reply([
-      '🛑 <b>Stop ho gaya.</b>',
-      'Jo pages padhe gaye wo DB me save hain (incremental save) — kuch nahi gaya.',
-      'Slot wapas worker ko de diya, ab normal kaam chalega.',
-    ].join('\n'), { parse_mode: 'HTML' });
-  });
-
-  bot.action('harvest_panel', async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    const { text, extra } = buildHarvestPanel();
-    await ctx.editMessageText(text, extra).catch(() => ctx.reply(text, extra));
-  });
-
-  bot.action('harvest_start', async (ctx) => {
-    await ctx.answerCbQuery('Harvest shuru…').catch(() => {});
-    await runHarvest(ctx);
-  });
-
-  bot.action('harvest_otp_run', async (ctx) => {
-    await ctx.answerCbQuery('OTP try shuru…').catch(() => {});
-    await runHarvestedOtp(ctx);
-  });
-
-  bot.action('harvest_clear_fail', async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    const n = db.clearHarvestedNumbers({ statuses: ['otp_fail', 'error'] });
-    await ctx.reply(`🗑 Cleared <code>${n}</code> failed numbers — ab wapas pool me aayenge.`, { parse_mode: 'HTML' });
-  });
-
-  bot.action('harvest_clear_all_ask', async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    const sum = db.getHarvestSummary();
-    await ctx.reply(
-      `⚠️ Poora harvested pool delete? <code>${sum.total}</code> numbers hat jayenge.`,
-      { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('✅ Haan, delete karo', 'harvest_clear_all_yes'), Markup.button.callback('❌ Cancel', 'harvest_panel')]]) }
-    );
-  });
-
-  bot.action('harvest_clear_all_yes', async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    const n = db.clearHarvestedNumbers();
-    await ctx.reply(`🗑 Poora pool clear — <code>${n}</code> numbers hate.`, { parse_mode: 'HTML' });
-  });
-
   bot.command(['logs', 'log', 'reasons'], async (ctx) => {
     const limit = Math.min(40, Math.max(5, Number((ctx.message.text || '').split(/\s+/)[1]) || 22));
     const { text, extra } = buildNumberLogView(limit);
@@ -1702,65 +1221,26 @@ export function registerBotUi({
     await ctx.reply(text, extra);
   });
 
-  bot.command('slots', async (ctx) => {
-    const page = Number((ctx.message.text || '').split(/\s+/)[1]) || 1;
-    const { text, extra } = buildSlotsPage(page);
-    await ctx.reply(text, extra);
-  });
-
   bot.command('startall', async (ctx) => {
-    const cfg = getRuntimeConfig();
-    if (cfg.firebaseMode && otpEngine) {
-      const res = await otpEngine.start();
-      if (!res.ok) {
-        await ctx.reply('⚠️ Koi Firebase source nahi hai — pehle <code>/firebase</code> se URL add karo.', { parse_mode: 'HTML' });
-      } else {
-        await ctx.reply(`🔥 Started <b>Firebase Fresh-Only Mode</b> (${res.lanes} parallel lanes, ${res.totalSources} sources — Already-Registered AUTO SKIP ✅).`, { parse_mode: 'HTML' });
-      }
+    if (!otpEngine) {
+      await ctx.reply('❌ Engine load nahi hua.');
+      return;
+    }
+    const res = await otpEngine.start();
+    if (!res.ok) {
+      await ctx.reply('⚠️ Koi Firebase source nahi hai — pehle <code>/firebase</code> se URL add karo.', { parse_mode: 'HTML' });
     } else {
-      const res = await slotManager.startAll();
-      await ctx.reply(`🚀 Started <b>${res.started}</b> slots (total enabled: ${res.totalEnabled}${res.skippedDead ? `, skipped dead: ${res.skippedDead}` : ''}).`, { parse_mode: 'HTML' });
+      await ctx.reply(`🔥 Started <b>Firebase Fresh-Only Mode</b> (${res.lanes} parallel lanes, ${res.totalSources} sources — Already-Registered AUTO SKIP ✅).`, { parse_mode: 'HTML' });
     }
     const { text, extra } = buildDashboard();
     await ctx.reply(text, extra);
   });
 
   bot.command('stopall', async (ctx) => {
-    const [tgRes] = await Promise.all([
-      slotManager.stopAll({ gracefulMs: 15_000, persistStopped: true }),
-      otpEngine ? otpEngine.stop({ gracefulMs: 12_000 }) : Promise.resolve(),
-    ]);
-    await ctx.reply(`🛑 Stopped cleanly (TG slots stopped: <b>${tgRes.stopped}</b>, Firebase stopped).`, { parse_mode: 'HTML' });
-  });
-
-  bot.command('resethealth', async (ctx) => {
-    const count = db.resetAllAccountHealth();
-    slotManager.wakeCooldownSlots();
-    await ctx.reply(`♻️ Reset health/cooldown on <b>${count}</b> slots.`, { parse_mode: 'HTML' });
-    if (slotManager.desiredRunning) {
-      await slotManager.startAll();
+    if (otpEngine?.running) {
+      await otpEngine.stop({ gracefulMs: 12_000 });
     }
-  });
-
-  bot.command('setbot', async (ctx) => {
-    const arg = (ctx.message.text || '').split(/\s+/)[1] || '';
-    if (!arg) {
-      await ctx.reply('Usage: <code>/setbot hathi</code> | <code>/setbot hermes</code> | <code>/setbot chauhan</code>', { parse_mode: 'HTML' });
-      return;
-    }
-    const profile = normalizeOtpBotProfileId(arg);
-    db.setSetting('defaultOtpBot', profile);
-    const res = slotManager.setAllSlotsOtpBot(profile);
-    await ctx.reply(`🤖 Default + all <b>${res.updated}</b> slots switched to <b>${esc(OTP_BOT_PROFILES[profile].uiLabel)}</b>.`, { parse_mode: 'HTML' });
-  });
-
-  bot.command('spreadbots', async (ctx) => {
-    const res = slotManager.spreadSlotsAcrossBots();
-    const d = res.distribution || {};
-    await ctx.reply(
-      `🔀 Spread <b>${res.updated}</b> slots across all 3 OTP bots:\n🐘 Hathi: <b>${d.hathi || 0}</b> | 📨 Hermes: <b>${d.hermes || 0}</b> | 🔐 HardX: <b>${d.chauhan || 0}</b>`,
-      { parse_mode: 'HTML' }
-    );
+    await ctx.reply('🛑 Engine stopped (Firebase lanes band).', { parse_mode: 'HTML' });
   });
 
   // /setkey [toing|blinkit] KEY
@@ -1841,40 +1321,8 @@ export function registerBotUi({
     await sendSessionsBundle(ctx, limit);
   });
 
-  bot.command('import', async (ctx) => {
-    chatModes.set(String(ctx.chat.id), { type: 'import' });
-    await ctx.reply([
-      `📥 <b>BULK IMPORT SPARE TELEGRAM ACCOUNTS (Up to 50)</b>`,
-      ``,
-      `Paste 1–50 lines (ya <code>.txt</code> / <code>.json</code> file bhejo). Security ke liye aapka message turant delete kar diya jayega:`,
-      ``,
-      `<b>Supported formats:</b>`,
-      `• <code>1BVtsOHw...</code> (ek line = ek StringSession)`,
-      `• <code>acc1|1BVtsOHw...</code> (label + session)`,
-      `• <code>acc1|hathi|1BVtsOHw...</code> (label + otpBot + session)`,
-      `• JSON array: <code>[{"label":"acc1","otpBot":"hathi","session":"1BV..."}]</code>`,
-      ``,
-      `Cancel karne ke liye <code>/cancel</code> bhejo.`,
-    ].join('\n'), { parse_mode: 'HTML' });
-  });
-
-  bot.command('addaccount', async (ctx) => {
-    await startInteractivePhoneLogin(ctx);
-  });
-
-  bot.command(['addqr', 'qr'], async (ctx) => {
-    await startQrLogin(ctx);
-  });
-
   function abortChatFlow(chatId) {
-    const key = String(chatId);
-    const mode = chatModes.get(key);
-    if (mode?.type === 'login') {
-      mode.cancelled = true;
-      try { mode.abortController?.abort(); } catch {}
-      mode.rejectInput?.(new Error('Cancelled by user'));
-    }
-    chatModes.delete(key);
+    chatModes.delete(String(chatId));
   }
 
   bot.command('cancel', async (ctx) => {
@@ -1902,228 +1350,6 @@ export function registerBotUi({
     });
   }
 
-  // ── Shared Helper: Save & Auto-Start Newly Logged-In Account ───────────────
-  async function saveLoggedInAccount(ctx, res) {
-    const cfg = getRuntimeConfig();
-    const added = db.addAccount({
-      session: res.session,
-      label: res.me ? res.me.split('·')[0].trim().slice(0, 24) : (res.phone || 'Spare'),
-      tgUserLabel: res.me || res.phone || '',
-      otpBotProfile: cfg.defaultOtpBot,
-      maxSlots: cfg.maxSlots,
-    });
-
-    if (added.ok) {
-      await ctx.reply([
-        `✅ <b>Spare Account Added!</b>`,
-        `🎛 Slot: <b>#${added.slotNo}</b> (${esc(added.label)})`,
-        `👤 Account: <code>${esc(res.me || res.phone)}</code>`,
-        `🤖 OTP Bot: <code>${esc(added.otpBotProfile)}</code>`,
-      ].join('\n'), { parse_mode: 'HTML' });
-
-      if (slotManager.desiredRunning) {
-        await slotManager.startSlot(added.id);
-        await ctx.reply(`🚀 Slot #${added.slotNo} auto-started in parallel cluster!`);
-      }
-    } else {
-      await ctx.reply(`⚠️ Login OK, par save fail: <code>${esc(added.reason)}</code>`, { parse_mode: 'HTML' });
-    }
-  }
-
-  // ── Helper: Interactive Phone Login Flow ───────────────────────────────────
-  async function startInteractivePhoneLogin(ctx) {
-    const cfg = getRuntimeConfig();
-    if (!cfg.telegramApiId || !cfg.telegramApiHash) {
-      await ctx.reply('❌ Railway env me <code>TELEGRAM_API_ID</code> aur <code>TELEGRAM_API_HASH</code> pehle set karo (my.telegram.org).', { parse_mode: 'HTML' });
-      return;
-    }
-    const chatId = String(ctx.chat.id);
-    if (chatModes.get(chatId)?.type === 'login') {
-      await ctx.reply('⏳ Ek account login pehle se chal raha hai — pehle complete ya /cancel karo.');
-      return;
-    }
-
-    const flow = {
-      type: 'login',
-      cancelled: false,
-      resolveInput: null,
-      rejectInput: null,
-      resendFn: null,
-      nextType: '',
-    };
-    chatModes.set(chatId, flow);
-
-    const ask = async (promptHtml, buttons = [[Markup.button.callback('❌ Cancel', 'act_login_cancel')]]) => {
-      if (flow.cancelled) throw new Error('Cancelled');
-      await ctx.reply(promptHtml, {
-        parse_mode: 'HTML',
-        ...Markup.inlineKeyboard(buttons),
-      });
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          flow.resolveInput = null;
-          flow.rejectInput = null;
-          reject(new Error('Login input timeout (3 min)'));
-        }, 180_000);
-        flow.resolveInput = (val) => { clearTimeout(timer); flow.resolveInput = null; flow.rejectInput = null; resolve(val); };
-        flow.rejectInput = (err) => { clearTimeout(timer); flow.resolveInput = null; flow.rejectInput = null; reject(err); };
-      });
-    };
-
-    // Run login in background so Telegraf update loop stays completely non-blocking!
-    (async () => {
-      try {
-        const res = await loginInteractiveSession({
-          apiId: cfg.telegramApiId,
-          apiHash: cfg.telegramApiHash,
-          forceSMS: false,
-          shouldAbort: () => flow.cancelled,
-          callbacks: {
-            phoneNumber: () => ask([
-              `📱 Spare Telegram account ka <b>phone number</b> bhejo (e.g. <code>+919876543210</code>)`,
-              `<i>Tip: Agar account phone par Telegram app me login hai to code 1 sec me Telegram app me aayega (ya <b>/addqr</b> se seedha QR scan kar lo).</i>`,
-            ].join('\n')),
-            phoneCode: (_isCodeViaApp, info) => {
-              const summary = formatCodeDeliverySummary(info);
-              flow.resendFn = typeof info?.resend === 'function' ? info.resend : null;
-              flow.nextType = summary.nextType;
-              const btns = [];
-              if (flow.resendFn && summary.nextType) {
-                btns.push([Markup.button.callback(`🔄 Resend via ${summary.nextType.toUpperCase()}`, 'act_login_resend')]);
-              }
-              btns.push([
-                Markup.button.callback('📷 Switch to QR Login', 'act_login_switch_qr'),
-                Markup.button.callback('❌ Cancel', 'act_login_cancel'),
-              ]);
-              return ask([
-                summary.channelLine,
-                ``,
-                `🔑 <b>Login code yahan reply karo</b> (space daal ke bhi chalega, e.g. <code>1 2 3 4 5</code>):`,
-                summary.tipLine,
-              ].join('\n'), btns);
-            },
-            emailVerification: (emailInfo) => ask(
-              `📧 Telegram ne email verification code bheja hai${emailInfo?.emailPattern ? ` (<code>${esc(emailInfo.emailPattern)}</code>)` : ''}. Email code bhejo:`
-            ),
-            password: (hint) => ask(`🔐 Is account par 2FA ON hai${hint ? ` (hint: <code>${esc(hint)}</code>)` : ''}. <b>2FA password</b> bhejo:`),
-            onError: async (err) => {
-              await ctx.reply(`⚠️ Telegram login error: <code>${esc(String(err?.message || err).slice(0, 180))}</code>`, { parse_mode: 'HTML' }).catch(() => {});
-              return false;
-            },
-          },
-        });
-
-        await saveLoggedInAccount(ctx, res);
-      } catch (err) {
-        if (!flow.cancelled) {
-          await ctx.reply(`❌ Account login fail: <code>${esc(String(err?.message || err).slice(0, 180))}</code>`, { parse_mode: 'HTML' }).catch(() => {});
-        }
-      } finally {
-        if (chatModes.get(chatId) === flow) chatModes.delete(chatId);
-      }
-    })();
-  }
-
-  // ── Helper: QR Code Login Flow (Zero SMS/OTP issues!) ──────────────────────
-  async function startQrLogin(ctx) {
-    const cfg = getRuntimeConfig();
-    if (!cfg.telegramApiId || !cfg.telegramApiHash) {
-      await ctx.reply('❌ Railway env me <code>TELEGRAM_API_ID</code> aur <code>TELEGRAM_API_HASH</code> pehle set karo (my.telegram.org).', { parse_mode: 'HTML' });
-      return;
-    }
-    const chatId = String(ctx.chat.id);
-    if (chatModes.get(chatId)?.type === 'login') {
-      await ctx.reply('⏳ Ek account login pehle se chal raha hai — pehle complete ya /cancel karo.');
-      return;
-    }
-
-    const abortController = new AbortController();
-    const flow = {
-      type: 'login',
-      cancelled: false,
-      abortController,
-      resolveInput: null,
-      rejectInput: null,
-    };
-    chatModes.set(chatId, flow);
-
-    const overallTimeout = setTimeout(() => {
-      if (!flow.cancelled) {
-        flow.cancelled = true;
-        try { abortController.abort(); } catch {}
-        ctx.reply('⏱ QR login timeout (2 min) — dobara try karne ke liye /addqr bhejo.').catch(() => {});
-      }
-    }, 120_000);
-
-    let lastQrMsgId = 0;
-
-    (async () => {
-      try {
-        const res = await loginQrSession({
-          apiId: cfg.telegramApiId,
-          apiHash: cfg.telegramApiHash,
-          abortSignal: abortController.signal,
-          callbacks: {
-            qrCode: async ({ url }) => {
-              if (flow.cancelled) return;
-              const pngBuf = await QRCode.toBuffer(url, { width: 320, margin: 2 });
-              if (lastQrMsgId) {
-                await ctx.telegram.deleteMessage(ctx.chat.id, lastQrMsgId).catch(() => {});
-              }
-              const sent = await ctx.replyWithPhoto(
-                { source: pngBuf, filename: 'telegram-qr-login.png' },
-                {
-                  caption: [
-                    `📷 <b>QR LOGIN — ZERO OTP NEEDED!</b>`,
-                    ``,
-                    `1️⃣ Spare Telegram app kholo`,
-                    `2️⃣ <b>Settings → Devices → Link Desktop Device</b>`,
-                    `3️⃣ Ye QR scan karo (30s me auto-refresh hota hai)`,
-                  ].join('\n'),
-                  parse_mode: 'HTML',
-                  ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'act_login_cancel')]]),
-                }
-              );
-              lastQrMsgId = sent?.message_id || 0;
-            },
-            password: async (hint) => {
-              if (flow.cancelled) throw new Error('Cancelled');
-              await ctx.reply(
-                `🔐 QR scan OK! Is account par 2FA ON hai${hint ? ` (hint: <code>${esc(hint)}</code>)` : ''}. <b>2FA password</b> bhejo:`,
-                { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'act_login_cancel')]]) }
-              );
-              return new Promise((resolve, reject) => {
-                const timer = setTimeout(() => {
-                  flow.resolveInput = null;
-                  flow.rejectInput = null;
-                  reject(new Error('2FA input timeout'));
-                }, 120_000);
-                flow.resolveInput = (val) => { clearTimeout(timer); flow.resolveInput = null; flow.rejectInput = null; resolve(val); };
-                flow.rejectInput = (err) => { clearTimeout(timer); flow.resolveInput = null; flow.rejectInput = null; reject(err); };
-              });
-            },
-            onError: async (err) => {
-              await ctx.reply(`⚠️ QR login error: <code>${esc(String(err?.message || err).slice(0, 180))}</code>`, { parse_mode: 'HTML' }).catch(() => {});
-              return false;
-            },
-          },
-        });
-
-        if (lastQrMsgId) {
-          await ctx.telegram.deleteMessage(ctx.chat.id, lastQrMsgId).catch(() => {});
-        }
-        await saveLoggedInAccount(ctx, res);
-      } catch (err) {
-        if (!flow.cancelled && err?.name !== 'AbortError') {
-          await ctx.reply(`❌ QR login fail: <code>${esc(String(err?.message || err).slice(0, 180))}</code>`, { parse_mode: 'HTML' }).catch(() => {});
-        }
-      } finally {
-        clearTimeout(overallTimeout);
-        if (chatModes.get(chatId) === flow) chatModes.delete(chatId);
-      }
-    })();
-  }
-
   // ── Callback Actions ───────────────────────────────────────────────────────
   bot.action('act_dash', async (ctx) => {
     await ctx.answerCbQuery().catch(() => {});
@@ -2132,18 +1358,22 @@ export function registerBotUi({
   });
 
   bot.action('act_start_all', async (ctx) => {
-    await ctx.answerCbQuery('🚀 Starting slots...').catch(() => {});
-    const res = await slotManager.startAll();
+    await ctx.answerCbQuery('🔥 Starting Firebase engine...').catch(() => {});
+    if (otpEngine) {
+      const res = await otpEngine.start();
+      if (!res.ok) {
+        await ctx.reply('⚠️ Koi Firebase source nahi hai — pehle <b>🔥 FB Panel → ➕ Add Firebase (Bulk)</b> se DB URL daalo.', { parse_mode: 'HTML' });
+      }
+    }
     const { text, extra } = buildDashboard();
     await editOrReply(ctx, text, extra);
-    if (res.totalEnabled === 0) {
-      await ctx.reply('⚠️ Koi enabled spare TG account nahi mila — pehle <b>Bulk Import</b> ya <b>Add via Phone</b> se accounts add karo.', { parse_mode: 'HTML' });
-    }
   });
 
   bot.action('act_stop_all', async (ctx) => {
-    await ctx.answerCbQuery('🛑 Stopping slots cleanly...').catch(() => {});
-    await slotManager.stopAll({ gracefulMs: 15_000, persistStopped: true });
+    await ctx.answerCbQuery('🛑 Stopping Firebase engine...').catch(() => {});
+    if (otpEngine?.running) {
+      await otpEngine.stop({ gracefulMs: 15_000 });
+    }
     const { text, extra } = buildDashboard();
     await editOrReply(ctx, text, extra);
   });
@@ -2152,7 +1382,7 @@ export function registerBotUi({
   bot.action('act_toggle_fb_mode', async (ctx) => {
     const next = !getRuntimeConfig().firebaseMode;
     await ctx.answerCbQuery(
-      next ? '🔥 Firebase Fresh-Only Mode ON (Already-Reg Auto Skip)' : '🤖 Switched back to Telegram OTP Bot Mode'
+      next ? '🔥 Firebase Fresh-Only Mode ON (Already-Reg Auto Skip)' : '🔥 Firebase mode OFF — engine stopped'
     ).catch(() => {});
     const res = await switchFirebaseMode(next);
     const { text, extra } = buildDashboard();
@@ -2175,9 +1405,6 @@ export function registerBotUi({
     }
     await ctx.answerCbQuery('🔥 Starting Firebase Fresh-Only Mode...').catch(() => {});
     db.setSetting('firebaseMode', true);
-    if (slotManager.desiredRunning || slotManager.getDashboardSnapshot().runningCount > 0) {
-      await slotManager.stopAll({ gracefulMs: 10_000, persistStopped: false });
-    }
     const res = await otpEngine.start();
     const { text, extra } = buildDashboard();
     await editOrReply(ctx, text, extra);
@@ -2304,60 +1531,6 @@ export function registerBotUi({
     await editOrReply(ctx, text, extra);
   });
 
-  bot.action('act_import', async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    chatModes.set(String(ctx.chat.id), { type: 'import' });
-    await ctx.reply([
-      `📥 <b>BULK IMPORT (1–50 StringSessions)</b>`,
-      `Paste sessions (1 per line, ya <code>label|session</code>, ya <code>label|hathi|session</code>) ya <code>.txt</code>/<code>.json</code> file upload karo.`,
-      `<i>Aapka message turant delete kar diya jayega. Cancel: /cancel</i>`,
-    ].join('\n'), { parse_mode: 'HTML' });
-  });
-
-  bot.action('act_add_phone', async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    await startInteractivePhoneLogin(ctx);
-  });
-
-  bot.action('act_add_qr', async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    await startQrLogin(ctx);
-  });
-
-  bot.action('act_login_cancel', async (ctx) => {
-    await ctx.answerCbQuery('Cancelled').catch(() => {});
-    abortChatFlow(ctx.chat.id);
-    await ctx.reply('✅ Login cancelled.');
-  });
-
-  bot.action('act_login_switch_qr', async (ctx) => {
-    await ctx.answerCbQuery('Switching to QR...').catch(() => {});
-    abortChatFlow(ctx.chat.id);
-    await startQrLogin(ctx);
-  });
-
-  bot.action('act_login_resend', async (ctx) => {
-    const flow = chatModes.get(String(ctx.chat.id));
-    if (!flow || flow.type !== 'login' || typeof flow.resendFn !== 'function') {
-      await ctx.answerCbQuery('Resend available nahi hai abhi.', { show_alert: true }).catch(() => {});
-      return;
-    }
-    await ctx.answerCbQuery('🔄 Resending code...').catch(() => {});
-    try {
-      const nextInfo = await flow.resendFn();
-      const summary = formatCodeDeliverySummary(nextInfo);
-      flow.resendFn = typeof nextInfo?.resend === 'function' ? nextInfo.resend : null;
-      flow.nextType = summary.nextType;
-      await ctx.reply([
-        `🔄 <b>Code Resent!</b>`,
-        summary.channelLine,
-        summary.tipLine,
-      ].join('\n'), { parse_mode: 'HTML' });
-    } catch (err) {
-      await ctx.reply(`⚠️ Resend fail: <code>${esc(String(err?.message || err).slice(0, 160))}</code>\n<i>Tip: /addqr se QR login use karo (zero SMS needed).</i>`, { parse_mode: 'HTML' });
-    }
-  });
-
   bot.action('act_logs', async (ctx) => {
     await ctx.answerCbQuery().catch(() => {});
     const { text, extra } = buildNumberLogView(22);
@@ -2375,7 +1548,6 @@ export function registerBotUi({
   bot.action('cool_clear_temp', async (ctx) => {
     const svc = activeName();
     const removed = db.clearCooldownsByStatus(['otp_timeout_cool', 'send_otp_blocked'], { service: svc });
-    slotManager.clearAllLocalExcludes();
     await ctx.answerCbQuery(`🧹 ${removed} temp cooldown(s) cleared`).catch(() => {});
     const { text, extra } = buildCooldownsView();
     await editOrReply(ctx, text, extra);
@@ -2383,7 +1555,6 @@ export function registerBotUi({
 
   bot.action('cool_clear_reg', async (ctx) => {
     const removed = db.clearCooldownsByStatus(['already_registered'], { service: activeName() });
-    slotManager.clearAllLocalExcludes();
     await ctx.answerCbQuery(`🚫 ${removed} already_registered cleared`).catch(() => {});
     const { text, extra } = buildCooldownsView();
     await editOrReply(ctx, text, extra);
@@ -2392,7 +1563,6 @@ export function registerBotUi({
   bot.action('cool_clear_seed', async (ctx) => {
     const removed = db.clearCooldownsByStatus(['seed'], { service: activeName() });
     db.setSetting('skipSeedOnBoot', true);
-    slotManager.clearAllLocalExcludes();
     await ctx.answerCbQuery(`📦 ${removed} seed number(s) cleared`).catch(() => {});
     const { text, extra } = buildCooldownsView();
     await editOrReply(ctx, text, extra);
@@ -2407,7 +1577,6 @@ export function registerBotUi({
   bot.action('cool_clear_all_yes', async (ctx) => {
     const removed = db.clearCooldownsByStatus('all', { service: activeName() });
     db.setSetting('skipSeedOnBoot', true);
-    slotManager.clearAllLocalExcludes();
     await ctx.answerCbQuery(`🗑 ${removed} cooldown(s) cleared`).catch(() => {});
     const { text, extra } = buildCooldownsView();
     await editOrReply(ctx, text, extra);
@@ -2422,92 +1591,6 @@ export function registerBotUi({
   bot.action('act_export_50', async (ctx) => {
     await ctx.answerCbQuery('📦 Exporting...').catch(() => {});
     await sendSessionsBundle(ctx, 50);
-  });
-
-  bot.action('act_reset_health', async (ctx) => {
-    const count = db.resetAllAccountHealth();
-    slotManager.wakeCooldownSlots();
-    await ctx.answerCbQuery(`♻️ Reset ${count} slots`).catch(() => {});
-    if (slotManager.desiredRunning) {
-      await slotManager.startAll();
-    }
-    const { text, extra } = buildDashboard();
-    await editOrReply(ctx, text, extra);
-  });
-
-  bot.action(/^slots_page_(\d+)$/, async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    const { text, extra } = buildSlotsPage(Number(ctx.match[1]));
-    await editOrReply(ctx, text, extra);
-  });
-
-  bot.action(/^slot_view_(\d+)_(\d+)$/, async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    const { text, extra } = buildSlotDetail(Number(ctx.match[1]), Number(ctx.match[2]));
-    await editOrReply(ctx, text, extra);
-  });
-
-  bot.action(/^slot_start_(\d+)_(\d+)$/, async (ctx) => {
-    const id = Number(ctx.match[1]);
-    const page = Number(ctx.match[2]);
-    const res = await slotManager.startSlot(id);
-    await ctx.answerCbQuery(res.ok ? `▶️ Slot #${res.slotNo} started` : `❌ ${res.reason}`).catch(() => {});
-    const { text, extra } = buildSlotDetail(id, page);
-    await editOrReply(ctx, text, extra);
-  });
-
-  bot.action(/^slot_stop_(\d+)_(\d+)$/, async (ctx) => {
-    const id = Number(ctx.match[1]);
-    const page = Number(ctx.match[2]);
-    await slotManager.stopSlot(id, { disable: true });
-    await ctx.answerCbQuery('⏹ Slot stopped & disabled').catch(() => {});
-    const { text, extra } = buildSlotDetail(id, page);
-    await editOrReply(ctx, text, extra);
-  });
-
-  bot.action(/^slot_reset_(\d+)_(\d+)$/, async (ctx) => {
-    const id = Number(ctx.match[1]);
-    const page = Number(ctx.match[2]);
-    db.resetAccountHealth(id);
-    await ctx.answerCbQuery('♻️ Health reset').catch(() => {});
-    const { text, extra } = buildSlotDetail(id, page);
-    await editOrReply(ctx, text, extra);
-  });
-
-  bot.action(/^slot_bot_(\d+)_([a-z]+)_(\d+)$/, async (ctx) => {
-    const id = Number(ctx.match[1]);
-    const pid = ctx.match[2];
-    const page = Number(ctx.match[3]);
-    slotManager.setSlotOtpBot(id, pid);
-    await ctx.answerCbQuery(`🤖 Switched to ${pid}`).catch(() => {});
-    const { text, extra } = buildSlotDetail(id, page);
-    await editOrReply(ctx, text, extra);
-  });
-
-  bot.action(/^slot_del_(\d+)_(\d+)$/, async (ctx) => {
-    const id = Number(ctx.match[1]);
-    const page = Number(ctx.match[2]);
-    await slotManager.removeSlot(id);
-    await ctx.answerCbQuery('🗑 Slot deleted').catch(() => {});
-    const { text, extra } = buildSlotsPage(page);
-    await editOrReply(ctx, text, extra);
-  });
-
-  bot.action('cfg_spread_bots', async (ctx) => {
-    const res = slotManager.spreadSlotsAcrossBots();
-    const d = res.distribution || {};
-    await ctx.answerCbQuery(`🔀 Spread: 🐘${d.hathi || 0} 📨${d.hermes || 0} 🔐${d.chauhan || 0}`).catch(() => {});
-    const { text, extra } = buildSettingsView();
-    await editOrReply(ctx, text, extra);
-  });
-
-  bot.action(/^cfg_allbot_([a-z]+)$/, async (ctx) => {
-    const pid = normalizeOtpBotProfileId(ctx.match[1]);
-    db.setSetting('defaultOtpBot', pid);
-    const res = slotManager.setAllSlotsOtpBot(pid);
-    await ctx.answerCbQuery(`🤖 All ${res.updated} slots -> ${pid}`).catch(() => {});
-    const { text, extra } = buildSettingsView();
-    await editOrReply(ctx, text, extra);
   });
 
   bot.action(/^cfg_otp_(\d+)$/, async (ctx) => {
@@ -2530,16 +1613,7 @@ export function registerBotUi({
   bot.action('cfg_toggle_skip_reg', async (ctx) => {
     const next = !(getRuntimeConfig().skipRegistered === true);
     db.setSetting('skipRegistered', next);
-    if (!next) slotManager.clearAllLocalExcludes();
     await ctx.answerCbQuery(`🆕 Skip Registered: ${next ? 'ON' : 'OFF'}`).catch(() => {});
-    const { text, extra } = buildSettingsView();
-    await editOrReply(ctx, text, extra);
-  });
-
-  bot.action('cfg_toggle_failover', async (ctx) => {
-    const next = !getRuntimeConfig().autoFailoverBots;
-    db.setSetting('autoFailoverBots', next);
-    await ctx.answerCbQuery(`🔁 Failover ${next ? 'ON' : 'OFF'}`).catch(() => {});
     const { text, extra } = buildSettingsView();
     await editOrReply(ctx, text, extra);
   });
@@ -2599,37 +1673,6 @@ export function registerBotUi({
     await editOrReply(ctx, text, extra);
   });
 
-  // ── Shared Bulk Import Handler ─────────────────────────────────────────────
-  async function handleBulkImportPayload(ctx, rawText) {
-    const cfg = getRuntimeConfig();
-    const parsed = parseBulkSessionsInput(rawText, { defaultOtpBot: cfg.defaultOtpBot });
-    if (!parsed.length) {
-      await ctx.reply('⚠️ Koi valid StringSession nahi mili. Dobara paste karo ya /cancel bhejo.');
-      return;
-    }
-    const res = db.importAccountsBulk(parsed, {
-      defaultOtpBot: cfg.defaultOtpBot,
-      maxSlots: cfg.maxSlots,
-    });
-    chatModes.delete(String(ctx.chat.id));
-
-    const lines = [
-      `📥 <b>BULK IMPORT COMPLETE</b>`,
-      `✅ Added: <b>${res.added.length}</b>`,
-      res.duplicates.length ? `♻️ Skipped duplicates: <b>${res.duplicates.length}</b>` : '',
-      res.invalid.length ? `❌ Invalid lines: <b>${res.invalid.length}</b>` : '',
-      res.capped ? `⚠️ Max slot cap (${cfg.maxSlots}) reached — skipped: <b>${res.capped}</b>` : '',
-    ].filter(Boolean);
-
-    if (res.added.length > 0 && slotManager.desiredRunning) {
-      await slotManager.startNewEnabledSlots();
-      lines.push(`🚀 Naye slots parallel cluster me auto-start ho gaye!`);
-    }
-    await ctx.reply(lines.join('\n'), { parse_mode: 'HTML' });
-    const dash = buildDashboard();
-    await ctx.reply(dash.text, dash.extra);
-  }
-
   // ── Shared Bulk Firebase URL Import Handler ────────────────────────────────
   async function handleBulkFirebaseAddPayload(ctx, rawText) {
     const res = db.addFirebaseSourcesBulk(rawText, { setFirstAsPrimary: false });
@@ -2663,7 +1706,7 @@ export function registerBotUi({
         await ctx.reply('Number report sirf configured owner ki private chat mein accept hoti hai.');
         return;
       }
-    } else if (mode?.type !== 'import' && mode?.type !== 'fb_add') {
+    } else if (mode?.type !== 'fb_add') {
       if (name.endsWith('.txt') || doc.mime_type === 'text/plain') {
         await ctx.reply('TXT import nahi hui: is chat mein koi file input pending nahi hai. File download nahi ki. Read-only number report ka format /firebase mein hai.');
       }
@@ -2698,11 +1741,7 @@ export function registerBotUi({
       return;
     }
     try {
-      if (mode.type === 'fb_add') {
-        await handleBulkFirebaseAddPayload(ctx, file.text);
-      } else {
-        await handleBulkImportPayload(ctx, file.text);
-      }
+      await handleBulkFirebaseAddPayload(ctx, file.text);
     } catch {
       await ctx.reply('File padh li, lekin import result confirm nahi hua.');
     }
@@ -2715,20 +1754,6 @@ export function registerBotUi({
     const chatId = String(ctx.chat.id);
     const mode = chatModes.get(chatId);
     if (!mode) return;
-
-    if (mode.type === 'login' && mode.resolveInput) {
-      // Delete sensitive OTP / 2FA messages
-      await ctx.deleteMessage().catch(() => {});
-      mode.resolveInput(text);
-      return;
-    }
-
-    if (mode.type === 'import') {
-      // Immediately delete user's StringSession message from Telegram chat!
-      await ctx.deleteMessage().catch(() => {});
-      await handleBulkImportPayload(ctx, text);
-      return;
-    }
 
     if (mode.type === 'fb_add') {
       if (text.includes('|') || /[?&]auth=/i.test(text)) {

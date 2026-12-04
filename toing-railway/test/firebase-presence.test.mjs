@@ -20,10 +20,31 @@ function makeUi({ response = () => new Response('status\nactive\ninactive\nunkno
     getSetting: (key) => settings.get(key), setSetting: (key, value) => settings.set(key, value),
     listFirebaseSources: () => [],
     getFirebaseHealthSummary: () => ({ total: 8, live: 0, failed: 0, quarantined: 0, neverTried: 8 }),
+    getThroughputStats: () => ({
+      rate1m: 0, rate5m: 0, rate15m: 0, totalSessions: 0, last1h: 0,
+      usedByService: {}, alreadyRegistered5m: 0, timeouts5m: 0,
+      sendFails5m: 0, verifyFails5m: 0, checkFails5m: 0, hitRate5m: 0, avgSignupSec: 0,
+    }),
+    getDeliveryStats: () => ({ pending: 0, sent: 0, failed: 0 }),
   };
+  // Fake engine snapshot — dashboard reads saved-DB counts from here.
+  const otpEngine = {
+    getSnapshot: () => ({
+      desiredRunning: false, running: false, activeLanes: 0, stages: {},
+      currentSource: null, sourceIndex: 0, runSourcesTotal: 0, hotQueueSize: 0,
+      currentPoolSize: 0, currentUnseenSize: 0, createdInRun: 0,
+      skippedRegisteredInRun: 0, otpTimeoutsInRun: 0, lastError: '',
+      health: { total: 8, live: 0, failed: 0, quarantined: 0, neverTried: 8 },
+    }),
+  };
+  const toingClient = { getStats: () => ({ keysCount: 0, semaphore: { active: 0, limit: 0 }, rateLimited429: 0 }) };
+  cfg.firebaseConcurrency = 12;
+  cfg.firebaseOtpTimeoutMs = 60_000;
+  cfg.firebaseOtpProbeMs = 25_000;
+  cfg.targetAccountsPerMin = 20;
+  cfg.otpTimeoutMs = 30_000;
   registerBotUi({
-    bot, db, getRuntimeConfig: () => cfg,
-    slotManager: { getDashboardSnapshot: () => ({ throughput: {}, delivery: {}, toing: { semaphore: {} }, stages: {} }) },
+    bot, db, otpEngine, toingClient, getRuntimeConfig: () => cfg,
     fetchImpl: async (url) => { calls.fetch++; assert.equal(url, 'https://fixture.invalid/file'); return response(); },
   });
   const ctx = {

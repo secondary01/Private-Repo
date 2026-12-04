@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { GoldDropClient, goldDropEmailForMobile, isGoldDropDailyOtpLimit, isGoldDropInvalidOtp, isGoldDropSecurityCheck, retryGoldDropSecurity, signGoldDropPayload, unwrapGoldDropResponse } from './gold-drop-client.js';
 import { GoldDropCookieJar } from './gold-drop-cookies.js';
 import { extractGoldDropReward, isNewGoldDropReward, findFreshGoldDropReward } from './gold-drop-rewards.js';
-import { parseTelegramNumberCard } from './telegram-otp-source.js';
 import { parseWinningCodes, checkGoldDropCode, launchGoldDropChecker, launchGoldDropStealthChecker, warmupGoldDropStealth, registerGoldDropStealth, verifyGoldDropOtpStealth } from './gold-drop-checker.js';
 
 const key = 'abcdefghijklmnopqrstuv';
@@ -134,14 +133,18 @@ assert.equal(extractGoldDropReward('OTP 123456, registration success'), null);
 assert.deepEqual(extractGoldDropReward('[VK-BGCITY-S] Your reward code: ABC12345. Redeem now'), { code: 'ABC12345', sms: '[VK-BGCITY-S] Your reward code: ABC12345. Redeem now' });
 assert.deepEqual(extractGoldDropReward('[VK-BGCITY-S] Your reward code is\nAB12CD34. Visit the site\nTIME: 5:21'), { code: 'AB12CD34', sms: '[VK-BGCITY-S] Your reward code is\nAB12CD34. Visit the site' });
 assert.equal(extractGoldDropReward('Your OTP code is 123456'), null);
-const hathiCard = '━[ 📞 ʏᴏᴜʀ ɴᴜᴍʙᴇʀ ]━\n────────────────────\n📞 ɴᴜᴍʙᴇʀ: +91 70025 99623\n🟢 ꜱᴛᴀᴛᴜꜱ: ᴀᴄᴛɪᴠᴇ\n📱 ᴅᴇᴠɪᴄᴇ: RMX1827\n\n▪ ʟᴀꜱᴛ ꜱᴍꜱ\n[JX-BGCITY-S] Success! Your Reward Code is 7EKMXEY3R3H3. Please visit https://www.go\nᴛɪᴍᴇ: 17-11-2026 | 06:47 PM\n\n━ ⚡ HATHIX OTP ━';
-assert.equal(parseTelegramNumberCard(hathiCard)?.phone, '7002599623');
-const cardPhoneOf = text => parseTelegramNumberCard(text)?.phone || '';
-const hathiReward = { code: '7EKMXEY3R3H3', sms: '[JX-BGCITY-S] Success! Your Reward Code is 7EKMXEY3R3H3. Please visit https://www.go' };
-assert.deepEqual(findFreshGoldDropReward([{ id: 10, text: hathiCard }], { phone: '7002599623', baseline: ['10|old OTP card'], cardPhoneOf }), hathiReward);
-assert.equal(findFreshGoldDropReward([{ id: 10, text: hathiCard }], { phone: '9999999999', baseline: [], cardPhoneOf }), null);
-assert.equal(findFreshGoldDropReward([{ id: 10, text: hathiCard }], { phone: '7002599623', baseline: [`10|${hathiCard}`], cardPhoneOf }), null);
-assert.equal(findFreshGoldDropReward([{ id: 10, text: hathiCard }], { phone: '7002599623', deliveredCodes: new Set(['7EKMXEY3R3H3']), cardPhoneOf }), null);
+const rewardCard = '━[ 📞 ʏᴏᴜʀ ɴᴜᴍʙᴇʀ ]━\n────────────────────\n📞 ɴᴜᴍʙᴇʀ: +91 70025 99623\n🟢 ꜱᴛᴀᴛᴜꜱ: ᴀᴄᴛɪᴠᴇ\n📱 ᴅᴇᴠɪᴄᴇ: RMX1827\n\n▪ ʟᴀꜱᴛ ꜱᴍꜱ\n[JX-BGCITY-S] Success! Your Reward Code is 7EKMXEY3R3H3. Please visit https://www.go\nᴛɪᴍᴇ: 17-11-2026 | 06:47 PM\n\n━ ⚡ FIREBASE OTP ━';
+// Local card-phone extractor for the reward card text.
+const cardPhoneOf = (text = '') => {
+  const m = String(text).match(/\+?91[\s-]*([6-9]\d{4})[\s-]?(\d{5})/);
+  return m ? m[1] + m[2] : '';
+};
+assert.equal(cardPhoneOf(rewardCard), '7002599623');
+const goldDropReward = { code: '7EKMXEY3R3H3', sms: '[JX-BGCITY-S] Success! Your Reward Code is 7EKMXEY3R3H3. Please visit https://www.go' };
+assert.deepEqual(findFreshGoldDropReward([{ id: 10, text: rewardCard }], { phone: '7002599623', baseline: ['10|old OTP card'], cardPhoneOf }), goldDropReward);
+assert.equal(findFreshGoldDropReward([{ id: 10, text: rewardCard }], { phone: '9999999999', baseline: [], cardPhoneOf }), null);
+assert.equal(findFreshGoldDropReward([{ id: 10, text: rewardCard }], { phone: '7002599623', baseline: [`10|${rewardCard}`], cardPhoneOf }), null);
+assert.equal(findFreshGoldDropReward([{ id: 10, text: rewardCard }], { phone: '7002599623', deliveredCodes: new Set(['7EKMXEY3R3H3']), cardPhoneOf }), null);
 assert.equal(goldDropEmailForMobile('itsnoob012@gmail.com', '9876543210', () => 0), 'itsnoob012+987654@gmail.com');
 assert.equal(goldDropEmailForMobile('itsnoob012@gmail.com', '9876543210', n => n - 1), 'itsnoob012+012345@gmail.com');
 assert.throws(() => goldDropEmailForMobile('not-an-email', '9876543210'), /Invalid/);

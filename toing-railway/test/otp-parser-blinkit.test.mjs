@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  parseOtpBotText,
+  parseOtpCardText,
   parseTelegramOtpMessage,
   extractLooseOtpCode,
   isBlinkitSender,
@@ -41,14 +41,14 @@ const CARD_B = `━[ 📞 ʏᴏᴜʀ ɴᴜᴍʙᴇʀ ]━
 ᴛɪᴍᴇ: 01-12-2026 | 02:20 am`;
 
 test('Blinkit 4-digit OTP parse hota hai (owner ka exact card A)', () => {
-  const p = parseOtpBotText(CARD_A);
+  const p = parseOtpCardText(CARD_A);
   assert.equal(p.code, '5363', 'OTP 5363 milna chahiye');
   assert.equal(p.phone, '6202131667');
   assert.equal(p.sender, 'CP-blnkit-S');
 });
 
 test('Blinkit 4-digit OTP parse hota hai (owner ka exact card B)', () => {
-  const p = parseOtpBotText(CARD_B);
+  const p = parseOtpCardText(CARD_B);
   assert.equal(p.code, '2924');
   assert.equal(p.phone, '8759687327');
   assert.equal(p.sender, 'AX-blnkit-S');
@@ -88,7 +88,7 @@ test('Toing/Swiggy sender detect hote hain aur Blinkit se mix nahi hote', () => 
 test('Blinkit 6-digit OTP bhi chalta hai (panic na ho)', () => {
   const text = '[BLINKIT] OTP: 483920 — valid for 5 mins';
   assert.equal(extractCodeNearSender(text, 'BLINKIT'), '483920');
-  assert.equal(parseOtpBotText(text).code, '483920');
+  assert.equal(parseOtpCardText(text).code, '483920');
 });
 
 test('Toing 6-digit hi rehta hai — 4-digit nahi uthata', () => {
@@ -101,7 +101,7 @@ test('Toing 6-digit hi rehta hai — 4-digit nahi uthata', () => {
 test('Saal (2026) ko OTP nahi samajhta', () => {
   const text = '[CP-blnkit-S] OTP: 2026';
   assert.equal(extractCodeNearSender(text, 'CP-blnkit-S'), '');
-  assert.equal(parseOtpBotText(text).code, '');
+  assert.equal(parseOtpCardText(text).code, '');
 });
 
 test('Loose path bhi Blinkit 4-digit pakadta hai', () => {
@@ -111,8 +111,8 @@ test('Loose path bhi Blinkit 4-digit pakadta hai', () => {
 });
 
 test('Phone aur code dono alag alag cards se mix nahi hote', () => {
-  const a = parseOtpBotText(CARD_A);
-  const b = parseOtpBotText(CARD_B);
+  const a = parseOtpCardText(CARD_A);
+  const b = parseOtpCardText(CARD_B);
   assert.notEqual(a.phone, b.phone);
   assert.notEqual(a.code, b.code);
   assert.equal(a.phone, '6202131667');
@@ -123,7 +123,7 @@ test('Phone aur code dono alag alag cards se mix nahi hote', () => {
 
 test('Fancy unicode (small caps) normalize hota hai', () => {
   // ᴏᴛᴘ -> OTP, ɴᴜᴍʙᴇʀ -> NUMBER
-  const p = parseOtpBotText(CARD_A);
+  const p = parseOtpCardText(CARD_A);
   assert.match(p.normalizedText, /OTP:\s*5363/);
   assert.match(p.normalizedText, /NUMBER:/);
 });

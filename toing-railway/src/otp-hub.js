@@ -14,7 +14,7 @@
 // Match hone par turant callback — koi polling nahi, koi timeout nahi.
 
 import { FirebaseStream, STREAM_STATE } from './firebase-stream.js';
-import { normalizeFancyText } from './otp-profiles.js';
+import { normalizeFancyText } from './text-utils.js';
 
 // SMS body me se 6-digit OTP nikaalo.
 export function extractOtpCode(text) {

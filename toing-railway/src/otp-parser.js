@@ -1,4 +1,4 @@
-import { normalizeFancyText, otpBotSearchText } from './otp-profiles.js';
+import { normalizeFancyText, normalizeSearchText } from './text-utils.js';
 
 export function normalizeIndianMobileNumber(value) {
   if (value === null || value === undefined) return null;
@@ -23,36 +23,23 @@ function extractPhoneFromSegment(segment = '') {
   return match ? normalizeIndianMobileNumber(match[0]) : null;
 }
 
-export function extractTelegramCardPhone(text = '') {
-  const lines = normalizeFancyText(text).split(/\r?\n/);
-  for (const line of lines) {
-    const normalizedLine = otpBotSearchText(line);
-    if (!/\b(number|mobile|phone)\b/.test(normalizedLine)) continue;
-    if (/\b(find|search|active numbers|live indian numbers)\b/.test(normalizedLine)) continue;
-    const afterLabel = line.includes(':') ? line.slice(line.indexOf(':') + 1) : line;
-    const phone = extractPhoneFromSegment(afterLabel) || extractPhoneFromSegment(line);
-    if (phone) return phone;
-  }
-  return null;
-}
-
 function extractPhone(text = '') {
   const normalized = normalizeFancyText(text);
   const lines = normalized.split(/\r?\n/);
   for (const line of lines) {
-    if (!/\bnumber\b/i.test(otpBotSearchText(line))) continue;
+    if (!/\bnumber\b/i.test(normalizeSearchText(line))) continue;
     const afterLabel = line.includes(':') ? line.slice(line.indexOf(':') + 1) : line;
     const phone = extractPhoneFromSegment(afterLabel) || extractPhoneFromSegment(line);
     if (phone) return phone;
   }
   for (const line of lines) {
-    const s = otpBotSearchText(line);
+    const s = normalizeSearchText(line);
     if (/\bid\b/.test(s)) continue;
     const phone = extractPhoneFromSegment(line);
     if (phone) return phone;
   }
   const withoutIdLines = lines
-    .filter((line) => !/^\s*(?:telegram\s*)?id\b/i.test(otpBotSearchText(line)))
+    .filter((line) => !/^\s*(?:telegram\s*)?id\b/i.test(normalizeSearchText(line)))
     .join('\n');
   return extractPhoneFromSegment(withoutIdLines);
 }
@@ -60,7 +47,7 @@ function extractPhone(text = '') {
 function labelledValue(text, label) {
   const lines = normalizeFancyText(text).split(/\r?\n/);
   for (const line of lines) {
-    if (!otpBotSearchText(line).includes(label)) continue;
+    if (!normalizeSearchText(line).includes(label)) continue;
     if (!line.includes(':')) continue;
     return line.slice(line.indexOf(':') + 1).trim();
   }
@@ -154,10 +141,9 @@ export function isKnownOtpSender(value = '') {
 //   zepto          -> 6 (owner ka asli Zepto card: "OTP: 055902")
 //   ⚠️ Zepto ko 4-6 mat karo. Prod log me 4-digit "OTP 0412" accept hua aur
 //   verify fail — wo Blinkit ka card tha jo Zepto flow me ghus gaya.
-// ⚠️ Ye check kabhi bhi hardcoded `^\d{6}$` nahi hona chahiye — slot-worker me
-// wahi tha aur Blinkit ke valid 4-digit OTP ko "timeout" maan ke number 10m
-// cooldown par daal deta tha (bot ne 2.3s me "OTP nahi aaya" bol diya, jabki
-// OTP aa chuka tha).
+// ⚠️ Ye check kabhi bhi hardcoded `^\d{6}$` nahi hona chahiye — Blinkit ke
+// valid 4-digit OTP ko "timeout" maan ke number 10m cooldown par daal deta tha
+// (bot ne 2.3s me "OTP nahi aaya" bol diya, jabki OTP aa chuka tha).
 export function otpLengthRange(provider = '') {
   const p = normalizeFancyText(String(provider || '')).toLowerCase();
   // Sirf Blinkit 4-digit bhejta hai. Zepto/Toing/Swiggy 6-digit.
@@ -294,7 +280,7 @@ export function extractLooseOtpCode(text = '', { sender = '' } = {}) {
   return '';
 }
 
-export function parseOtpBotText(text = '') {
+export function parseOtpCardText(text = '') {
   const normalized = normalizeFancyText(text);
   const phone = extractPhone(normalized);
   const statusRaw = labelledValue(normalized, 'status');
@@ -344,166 +330,6 @@ export function parseOtpBotText(text = '') {
     signature,
     normalizedText: normalized,
   };
-}
-
-export function parseTelegramNumberCard(text = '') {
-  const parsed = parseOtpBotText(text);
-  const phone = extractTelegramCardPhone(text);
-  if (!phone) return null;
-  const signature = parsed.code
-    ? [parsed.sender, parsed.code, parsed.smsTimeMs || parsed.rawTime, phone].join('|')
-    : '';
-  return { ...parsed, phone, signature };
-}
-
-export function messageText(message) {
-  return String(message?.message ?? message?.text ?? '');
-}
-
-export function messageId(message) {
-  const id = Number(message?.id);
-  return Number.isFinite(id) ? id : 0;
-}
-
-export function telegramTsToMs(value) {
-  if (!value) return 0;
-  if (value instanceof Date) return value.getTime();
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return n > 1e12 ? n : n * 1000;
-}
-
-export const messageDateMs = (message) => telegramTsToMs(message?.date);
-export const messageEditMs = (message) => telegramTsToMs(message?.editDate) || messageDateMs(message);
-
-export function messageSignature(message) {
-  return `${messageId(message)}|${messageEditMs(message)}|${messageText(message)}`;
-}
-
-function messageButtonsText(message) {
-  try {
-    const rows = message?.buttons;
-    if (!rows) return '';
-    const flat = [];
-    for (const row of rows) {
-      if (Array.isArray(row)) {
-        for (const b of row) flat.push(String(b?.text || b?.button?.text || ''));
-      } else {
-        flat.push(String(row?.text || row?.button?.text || ''));
-      }
-    }
-    return flat.filter(Boolean).join('\n');
-  } catch {
-    return '';
-  }
-}
-
-export function parseTelegramOtpMessage(message = null) {
-  const text = messageText(message);
-  const strict = parseOtpBotText(text);
-  if (strict?.code) {
-    const card = parseTelegramNumberCard(text);
-    return { ...strict, phone: strict.phone || card?.phone || '', via: 'strict' };
-  }
-  const looseSrc = [text, messageButtonsText(message)].filter(Boolean).join('\n');
-  const loose = extractLooseOtpCode(looseSrc, { sender: strict?.sender || '' });
-  if (!loose) return null;
-  const card = parseTelegramNumberCard(text);
-  return {
-    phone: card?.phone || '',
-    code: loose,
-    sender: '',
-    rawTime: '',
-    smsTimeMs: 0,
-    signature: `loose|${loose}`,
-    via: 'loose',
-  };
-}
-
-export function selectLatestFreshNumberCard(messages = [], {
-  baselineSignatures = new Set(),
-  excludePhones = new Set(),
-  afterMessageId = 0,
-  afterSignature = '',
-  afterPhone = '',
-} = {}) {
-  const excluded = new Set(
-    [...(excludePhones || [])]
-      .map((p) => normalizePhone10(p))
-      .filter(Boolean)
-  );
-  const cursorId = Number(afterMessageId) || 0;
-  const cursorPhone = normalizePhone10(afterPhone);
-  const list = Array.isArray(messages) ? messages : [];
-
-  // Strict post-click matching: when waiting for a reply after clicking NEW NUMBER on cursorId,
-  // check ALL messages so a brand-new reply (id > cursorId) can NEVER be hidden behind an
-  // older message that happened to be edited at the same or later timestamp!
-  if (cursorId > 0) {
-    let newestNewMsg = null;
-    let editedCursorMsg = null;
-    let firstSeenCard = null;
-
-    for (const message of list) {
-      const card = parseTelegramNumberCard(messageText(message));
-      if (!card?.phone) continue;
-
-      const signature = messageSignature(message);
-      const id = messageId(message);
-      const result = { message, card, signature };
-      if (!firstSeenCard) firstSeenCard = result;
-
-      if (id > cursorId) {
-        if (baselineSignatures?.has?.(signature)) continue;
-        if (!newestNewMsg || id > messageId(newestNewMsg.message)) {
-          newestNewMsg = result;
-        }
-        continue;
-      }
-
-      if (id === cursorId && !editedCursorMsg) {
-        const changedSig = Boolean(afterSignature) && signature !== afterSignature;
-        const changedPhone = !cursorPhone || card.phone !== cursorPhone;
-        if (changedSig && changedPhone && !baselineSignatures?.has?.(signature)) {
-          editedCursorMsg = result;
-        }
-      }
-    }
-
-    const arrived = newestNewMsg || editedCursorMsg;
-    if (arrived) {
-      if (excluded.has(arrived.card.phone)) {
-        return { status: 'excluded-latest', result: arrived };
-      }
-      return { status: 'fresh', result: arrived };
-    }
-
-    if (!firstSeenCard) return { status: 'none', result: null };
-    const firstId = messageId(firstSeenCard.message);
-    if (firstId > 0 && firstId < cursorId) {
-      return { status: 'before-click-latest', result: firstSeenCard };
-    }
-    return { status: 'baseline-latest', result: firstSeenCard };
-  }
-
-  // No cursorId (initial on-screen check before any click): evaluate latest card in list
-  for (const message of list) {
-    const card = parseTelegramNumberCard(messageText(message));
-    if (!card?.phone) continue;
-
-    const signature = messageSignature(message);
-    const result = { message, card, signature };
-    if (baselineSignatures?.has?.(signature)) {
-      return { status: 'baseline-latest', result };
-    }
-
-    if (excluded.has(card.phone)) {
-      return { status: 'excluded-latest', result };
-    }
-    return { status: 'fresh', result };
-  }
-
-  return { status: 'none', result: null };
 }
 
 export function candidateIsNew(candidate = {}, baseline = {}) {

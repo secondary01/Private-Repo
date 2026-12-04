@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   isValidOtpCode,
   otpLengthRange,
-  parseOtpBotText,
+  parseOtpCardText,
 } from '../src/otp-parser.js';
 import { detectAlreadyRegistered } from '../src/blinkit-client.js';
 import { _extractSixDigitCode } from '../src/firebase-client.js';
@@ -13,7 +13,7 @@ import { _extractSixDigitCode } from '../src/firebase-client.js';
 // Log: `[Slot #14] ❌ DROP 8001160521 | reason=otp_timeout | 2.7s me koi OTP
 //       nahi aaya (0 refreshes)`
 //
-// 2.7 second = OTP **aa gaya tha** par reject ho gaya. Wajah: slot-worker me
+// 2.7 second = OTP **aa gaya tha** par reject ho gaya. Wajah: otp-engine me
 // hardcoded `^\\d{6}$` — Blinkit 4-digit bhejta hai.
 //
 // Log: har number `already_registered` skip ho raha tha, phir wapas try.
@@ -47,7 +47,7 @@ test('Panel card ka 4-digit OTP parse hota hai aur validator pass karta hai', ()
   const card = `📞 ɴᴜᴍʙᴇʀ: +91 62021 31667
 ▪ ʟᴀꜱᴛ ꜱᴍꜱ
 [CP-blnkit-S] ▪ ᴏᴛᴘ: 5363`;
-  const p = parseOtpBotText(card);
+  const p = parseOtpCardText(card);
   assert.equal(p.code, '5363');
   assert.equal(isValidOtpCode(p.code, 'blinkit'), true,
     'parse + validate dono pass hone chahiye — warna 2.7s timeout');
@@ -89,7 +89,7 @@ test('firebase-client: Blinkit brand line ka 4-digit code milta hai', () => {
 // kuch nahi milta — bypass sirf 30s budget jalata hai aur same numbers loop
 // me aate rehte hain (prod log me 6299523776, 8001160521, 9266614990).
 function ignoreRegisteredFor({ skipRegistered, provider }) {
-  // slot-worker.js _claimLockedPhone ka wahi logic
+  // otp-engine.js ka wahi claim logic
   const providerBypassAllowed = String(provider || 'toing').toLowerCase() !== 'blinkit';
   return providerBypassAllowed && skipRegistered !== true;
 }
@@ -111,9 +111,9 @@ test('Toing: purana behaviour intact — bypass milta hai', () => {
 //   [Slot #14] ❌ DROP 9508107350 | otp_timeout | 4.5s (0 refreshes, 10m cool)
 //   [Slot #13] ❌ DROP 7992151507 | otp_timeout | 2.6s (0 refreshes, 10m cool)
 //
-// 0 refreshes = humne OTP bot se poochha hi nahi. Number ko blame karna galat.
+// 0 refreshes = humne Firebase se poochha hi nahi. Number ko blame karna galat.
 function cooldownDecision({ ok, code, provider, refreshAttempts }) {
-  // slot-worker.js ka wahi logic
+  // otp-engine.js ka wahi logic
   const gotCode = Boolean(ok && code);
   const valid = ok && isValidOtpCode(code, provider);
   if (valid) return 'accepted';

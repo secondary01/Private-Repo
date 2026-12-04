@@ -1,4 +1,4 @@
-// Unit tests — Gold Drop AI Bridge (@GoldDropAi + OTP bot join).
+// Unit tests — Gold Drop AI Bridge (@GoldDropAi + Firebase OTP join).
 //   node test_golddropai-bridge.mjs
 //
 // Kya cover hota hai (network ke bina):
@@ -216,7 +216,7 @@ const ENGINE_CONFIG = {
   _setGoldDropBridgeClientOverrideForTests(client);
   const result = await runGoldDropAiClaim({
     phone: '6296591407',
-    otpProvider: async () => ({ code: '', error: 'OTP bot chat me code nahi mila' }),
+    otpProvider: async () => ({ code: '', error: 'Firebase inbox me code nahi mila' }),
     otpWatermark: async () => null,
     report: () => {},
     shouldAbort: () => false,
@@ -426,7 +426,7 @@ console.log('— Auto batch (number auto-fetch + single-claim loop) —');
   ok(res?.ok === true, 'auto: fail hone par bhi batch complete (STOP pe)');
 }
 
-// Invalid number from OTP bot → batch ruke, saaf error.
+// Invalid number from Firebase → batch ruke, saaf error.
 {
   const res = await runGoldDropAiAutoClaims({
     target: 3,

@@ -4,7 +4,6 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { encryptSecret, decryptSecret, resolveMasterKey, sessionFingerprint } from './crypto.js';
 import { normalizePhone10 } from './otp-parser.js';
-import { normalizeOtpBotProfileId } from './otp-profiles.js';
 import {
   MAX_BULK_FIREBASE_SOURCES,
   builtinSourceName,
@@ -80,27 +79,6 @@ export class ToingDb {
 
   _migrate() {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS tg_accounts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        slot_no INTEGER UNIQUE NOT NULL,
-        fingerprint TEXT UNIQUE NOT NULL,
-        label TEXT NOT NULL,
-        tg_user_label TEXT NOT NULL DEFAULT '',
-        session_enc TEXT NOT NULL,
-        api_id INTEGER NOT NULL DEFAULT 0,
-        api_hash TEXT NOT NULL DEFAULT '',
-        otp_bot_profile TEXT NOT NULL DEFAULT 'hathi',
-        enabled INTEGER NOT NULL DEFAULT 1,
-        health_status TEXT NOT NULL DEFAULT 'ready',
-        cooldown_until INTEGER NOT NULL DEFAULT 0,
-        last_error TEXT NOT NULL DEFAULT '',
-        created_count INTEGER NOT NULL DEFAULT 0,
-        attempt_count INTEGER NOT NULL DEFAULT 0,
-        fail_count INTEGER NOT NULL DEFAULT 0,
-        last_success_at INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
 
       -- ⚠️ PK = (phone, service), sirf phone NAHI.
       -- Cooldown har provider ka ALAG hota hai: Toing par number block ho jaye
@@ -244,22 +222,6 @@ export class ToingDb {
       CREATE INDEX IF NOT EXISTS idx_firebase_devices_quarantine
         ON firebase_devices(source_key, quarantined_until);
 
-      -- Harvested numbers: OTP bot ke "Active Numbers" panel se scrape kiye
-      -- gaye numbers. Ye OTP bot se aate hain (Firebase se nahi), isliye inka
-      -- apna table hai. Cooldown ke hisaab se status set hota hai taaki
-      -- harvest ke waqt hi filtered list bhi DB me padi rahe.
-      CREATE TABLE IF NOT EXISTS harvested_numbers (
-        phone TEXT PRIMARY KEY,
-        source_label TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'pool',
-        page_no INTEGER NOT NULL DEFAULT 0,
-        harvested_at INTEGER NOT NULL,
-        last_tried_at INTEGER NOT NULL DEFAULT 0,
-        otp_ok_count INTEGER NOT NULL DEFAULT 0,
-        otp_fail_count INTEGER NOT NULL DEFAULT 0,
-        last_error TEXT NOT NULL DEFAULT ''
-      );
-      CREATE INDEX IF NOT EXISTS idx_harvested_status ON harvested_numbers(status, harvested_at);
     `);
 
     // Additive column migrations for existing installs (older SQLite files).
@@ -432,246 +394,6 @@ export class ToingDb {
     return { present: true, added, kept, expired, totalInFile: numbers.length };
   }
 
-  // ── TG Spare Accounts (up to 50+) ──────────────────────────────────────────
-  _nextAvailableSlotNo(maxSlots = 100) {
-    const used = new Set(
-      this.db.prepare('SELECT slot_no FROM tg_accounts').all().map((r) => Number(r.slot_no))
-    );
-    for (let n = 1; n <= maxSlots; n++) {
-      if (!used.has(n)) return n;
-    }
-    const maxRow = this.db.prepare('SELECT COALESCE(MAX(slot_no), 0) AS m FROM tg_accounts').get();
-    return Number(maxRow?.m || 0) + 1;
-  }
-
-  _hydrateAccountRow(row, { includeSession = false } = {}) {
-    if (!row) return null;
-    const obj = {
-      id: Number(row.id),
-      slotNo: Number(row.slot_no),
-      fingerprint: String(row.fingerprint),
-      label: String(row.label),
-      tgUserLabel: String(row.tg_user_label || ''),
-      apiId: Number(row.api_id || 0),
-      apiHash: String(row.api_hash || ''),
-      otpBotProfile: normalizeOtpBotProfileId(row.otp_bot_profile),
-      enabled: Boolean(row.enabled),
-      healthStatus: String(row.health_status || 'ready'),
-      cooldownUntil: Number(row.cooldown_until || 0),
-      lastError: String(row.last_error || ''),
-      createdCount: Number(row.created_count || 0),
-      attemptCount: Number(row.attempt_count || 0),
-      failCount: Number(row.fail_count || 0),
-      lastSuccessAt: Number(row.last_success_at || 0),
-      createdAt: Number(row.created_at || 0),
-      updatedAt: Number(row.updated_at || 0),
-    };
-    if (includeSession) {
-      let decrypted = '';
-      try {
-        decrypted = decryptSecret(row.session_enc, this.masterKey);
-      } catch (err) {
-        obj.decryptError = err.message;
-      }
-      Object.defineProperty(obj, 'session', {
-        value: decrypted,
-        enumerable: false,
-        writable: false,
-      });
-    }
-    return obj;
-  }
-
-  addAccount({
-    session,
-    label = '',
-    tgUserLabel = '',
-    apiId = 0,
-    apiHash = '',
-    otpBotProfile = 'hathi',
-    enabled = true,
-    maxSlots = 50,
-  } = {}) {
-    const cleanSession = String(session || '').trim();
-    if (!cleanSession || cleanSession.length < 20) {
-      return { ok: false, reason: 'invalid_session' };
-    }
-    const fp = sessionFingerprint(cleanSession);
-    const existing = this.db.prepare('SELECT id, slot_no, label FROM tg_accounts WHERE fingerprint = ?').get(fp);
-    if (existing) {
-      return {
-        ok: false,
-        reason: 'duplicate',
-        existingId: Number(existing.id),
-        slotNo: Number(existing.slot_no),
-        label: existing.label,
-      };
-    }
-
-    const total = Number(this.db.prepare('SELECT COUNT(*) AS c FROM tg_accounts').get()?.c || 0);
-    if (total >= maxSlots) {
-      return { ok: false, reason: 'max_slots_reached', maxSlots };
-    }
-
-    const now = Date.now();
-    const slotNo = this._nextAvailableSlotNo(maxSlots);
-    const cleanLabel = String(label || '').trim() || `Slot-${String(slotNo).padStart(2, '0')}`;
-    const cleanBot = normalizeOtpBotProfileId(otpBotProfile);
-    const sessionEnc = encryptSecret(cleanSession, this.masterKey);
-
-    const res = this.db.prepare(`
-      INSERT INTO tg_accounts (
-        slot_no, fingerprint, label, tg_user_label, session_enc,
-        api_id, api_hash, otp_bot_profile, enabled,
-        health_status, cooldown_until, last_error, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 0, '', ?, ?)
-    `).run(
-      slotNo,
-      fp,
-      cleanLabel,
-      String(tgUserLabel || '').trim(),
-      sessionEnc,
-      Number(apiId) || 0,
-      String(apiHash || '').trim(),
-      cleanBot,
-      enabled ? 1 : 0,
-      now,
-      now
-    );
-
-    return {
-      ok: true,
-      id: Number(res.lastInsertRowid),
-      slotNo,
-      label: cleanLabel,
-      fingerprint: fp,
-      otpBotProfile: cleanBot,
-    };
-  }
-
-  importAccountsBulk(items = [], { defaultOtpBot = 'hathi', maxSlots = 50 } = {}) {
-    const summary = { added: [], duplicates: [], invalid: [], capped: 0 };
-    for (const item of Array.isArray(items) ? items : []) {
-      const res = this.addAccount({
-        session: item.session,
-        label: item.label || '',
-        tgUserLabel: item.tgUserLabel || '',
-        apiId: item.apiId || 0,
-        apiHash: item.apiHash || '',
-        otpBotProfile: item.otpBot || item.otpBotProfile || defaultOtpBot,
-        enabled: item.enabled !== false,
-        maxSlots,
-      });
-      if (res.ok) summary.added.push(res);
-      else if (res.reason === 'duplicate') summary.duplicates.push(res);
-      else if (res.reason === 'max_slots_reached') summary.capped += 1;
-      else summary.invalid.push(res);
-    }
-    return summary;
-  }
-
-  listAccounts({ includeSession = false, onlyEnabled = false } = {}) {
-    const sql = onlyEnabled
-      ? 'SELECT * FROM tg_accounts WHERE enabled = 1 ORDER BY slot_no ASC'
-      : 'SELECT * FROM tg_accounts ORDER BY slot_no ASC';
-    return this.db.prepare(sql).all().map((r) => this._hydrateAccountRow(r, { includeSession }));
-  }
-
-  getAccountById(id, { includeSession = false } = {}) {
-    const row = this.db.prepare('SELECT * FROM tg_accounts WHERE id = ?').get(Number(id));
-    return this._hydrateAccountRow(row, { includeSession });
-  }
-
-  getAccountBySlotNo(slotNo, { includeSession = false } = {}) {
-    const row = this.db.prepare('SELECT * FROM tg_accounts WHERE slot_no = ?').get(Number(slotNo));
-    return this._hydrateAccountRow(row, { includeSession });
-  }
-
-  updateAccountHealth(id, { healthStatus, cooldownUntil = 0, lastError = '', tgUserLabel = '' } = {}) {
-    const now = Date.now();
-    const sets = ['updated_at = ?'];
-    const params = [now];
-    if (healthStatus !== undefined) { sets.push('health_status = ?'); params.push(String(healthStatus)); }
-    if (cooldownUntil !== undefined) { sets.push('cooldown_until = ?'); params.push(Number(cooldownUntil) || 0); }
-    if (lastError !== undefined) { sets.push('last_error = ?'); params.push(String(lastError || '').slice(0, 220)); }
-    if (tgUserLabel) { sets.push('tg_user_label = ?'); params.push(String(tgUserLabel).slice(0, 80)); }
-    params.push(Number(id));
-    this.db.prepare(`UPDATE tg_accounts SET ${sets.join(', ')} WHERE id = ?`).run(...params);
-  }
-
-  setAccountEnabled(id, enabled) {
-    this.db.prepare('UPDATE tg_accounts SET enabled = ?, updated_at = ? WHERE id = ?')
-      .run(enabled ? 1 : 0, Date.now(), Number(id));
-  }
-
-  setAccountOtpBot(id, profileId) {
-    const clean = normalizeOtpBotProfileId(profileId);
-    this.db.prepare('UPDATE tg_accounts SET otp_bot_profile = ?, updated_at = ? WHERE id = ?')
-      .run(clean, Date.now(), Number(id));
-    return clean;
-  }
-
-  setAllAccountsOtpBot(profileId) {
-    const clean = normalizeOtpBotProfileId(profileId);
-    const res = this.db.prepare('UPDATE tg_accounts SET otp_bot_profile = ?, updated_at = ?')
-      .run(clean, Date.now());
-    return { profile: clean, updated: Number(res.changes || 0) };
-  }
-
-  spreadAccountsAcrossBots(profileIds = ['hathi', 'hermes', 'chauhan']) {
-    const bots = (Array.isArray(profileIds) && profileIds.length ? profileIds : ['hathi', 'hermes', 'chauhan'])
-      .map((p) => normalizeOtpBotProfileId(p));
-    const uniqueBots = [...new Set(bots)];
-    const rows = this.db.prepare('SELECT id, slot_no FROM tg_accounts ORDER BY slot_no ASC, id ASC').all();
-    const now = Date.now();
-    const distribution = {};
-    const assignments = [];
-    for (const b of uniqueBots) distribution[b] = 0;
-
-    this.withTransaction(() => {
-      const upd = this.db.prepare('UPDATE tg_accounts SET otp_bot_profile = ?, updated_at = ? WHERE id = ?');
-      rows.forEach((row, idx) => {
-        const bot = uniqueBots[idx % uniqueBots.length];
-        upd.run(bot, now, Number(row.id));
-        distribution[bot] = (distribution[bot] || 0) + 1;
-        assignments.push({ id: Number(row.id), slotNo: Number(row.slot_no), profile: bot });
-      });
-    });
-    return { updated: assignments.length, distribution, assignments };
-  }
-
-  resetAllAccountHealth() {
-    const res = this.db.prepare(`
-      UPDATE tg_accounts
-      SET health_status = 'ready', cooldown_until = 0, last_error = '', updated_at = ?
-    `).run(Date.now());
-    return Number(res.changes || 0);
-  }
-
-  resetAccountHealth(id) {
-    this.db.prepare(`
-      UPDATE tg_accounts
-      SET health_status = 'ready', cooldown_until = 0, last_error = '', updated_at = ?
-      WHERE id = ?
-    `).run(Date.now(), Number(id));
-  }
-
-  deleteAccount(id) {
-    this.db.prepare('DELETE FROM active_claims WHERE slot_id = ?').run(Number(id));
-    const res = this.db.prepare('DELETE FROM tg_accounts WHERE id = ?').run(Number(id));
-    return Number(res.changes || 0) > 0;
-  }
-
-  incrementAccountAttempt(id, { failed = false } = {}) {
-    if (failed) {
-      this.db.prepare('UPDATE tg_accounts SET attempt_count = attempt_count + 1, fail_count = fail_count + 1, updated_at = ? WHERE id = ?')
-        .run(Date.now(), Number(id));
-    } else {
-      this.db.prepare('UPDATE tg_accounts SET attempt_count = attempt_count + 1, updated_at = ? WHERE id = ?')
-        .run(Date.now(), Number(id));
-    }
-  }
-
   // ── Atomic Phone Claim Guard (cross-slot deduplication) ────────────────────
   // Guarantees TWO slots out of 50 can NEVER process the same mobile number
   // simultaneously, and no number inside its cooldown is ever reused.
@@ -750,18 +472,8 @@ export class ToingDb {
     }
   }
 
-  cleanExpiredClaims(now = Date.now()) {
-    const res = this.db.prepare('DELETE FROM active_claims WHERE expires_at <= ?').run(now);
-    return Number(res.changes || 0);
-  }
-
   clearAllActiveClaims() {
     const res = this.db.prepare('DELETE FROM active_claims').run();
-    return Number(res.changes || 0);
-  }
-
-  clearTelegramActiveClaims() {
-    const res = this.db.prepare('DELETE FROM active_claims WHERE slot_id > 0').run();
     return Number(res.changes || 0);
   }
 
@@ -921,7 +633,7 @@ export class ToingDb {
   commitCompletedSignup({
     phone,
     slotId = 0,
-    otpBot = '',
+    otpSource = '',
     isNew = false,
     exportObj = {},
     fileName = '',
@@ -992,7 +704,7 @@ export class ToingDb {
         normalizedExport.customerId,
         isNew ? 1 : 0,
         Number(slotId) || 0,
-        String(otpBot || ''),
+        String(otpSource || ''),
         rawJson,
         safeFileName,
         now
@@ -1025,20 +737,6 @@ export class ToingDb {
           VALUES (?, ?, ?, ?, 'pending', 0, ?, '', ?, 0)
         `).run(sessionId, cleanPhone, safeFileName, targetChat, now, now);
         deliveryId = Number(dq.lastInsertRowid);
-      }
-
-      // 5. Update slot stats
-      if (Number(slotId) > 0) {
-        this.db.prepare(`
-          UPDATE tg_accounts
-          SET created_count = created_count + 1,
-              attempt_count = attempt_count + 1,
-              last_success_at = ?,
-              health_status = 'ready',
-              last_error = '',
-              updated_at = ?
-          WHERE id = ?
-        `).run(now, now, Number(slotId));
       }
 
       // 6. Metrics event
@@ -1074,7 +772,7 @@ export class ToingDb {
     slotId = 0,
     slotNo = 0,
     phone = '',
-    otpBot = '',
+    otpSource = '',
     outcome = 'skip',
     reason = 'unknown',
     detail = '',
@@ -1088,7 +786,7 @@ export class ToingDb {
       Number(slotId) || 0,
       Number(slotNo) || 0,
       String(phone || '').slice(0, 20),
-      String(otpBot || '').slice(0, 24),
+      String(otpSource || '').slice(0, 24),
       String(outcome || 'skip').slice(0, 24),
       String(reason || 'unknown').slice(0, 64),
       String(detail || '').slice(0, 220),
@@ -1140,11 +838,9 @@ export class ToingDb {
   getNextPendingDelivery(now = Date.now()) {
     const row = this.db.prepare(`
       SELECT dq.id, dq.session_id, dq.phone, dq.file_name, dq.chat_id, dq.attempts,
-             ts.raw_json, ts.is_new, ts.slot_id, ts.otp_bot, ts.name, ts.token, ts.customer_id,
-             ta.slot_no
+             ts.raw_json, ts.is_new, ts.slot_id, ts.otp_bot, ts.name, ts.token, ts.customer_id
       FROM delivery_queue dq
       JOIN toing_sessions ts ON ts.id = dq.session_id
-      LEFT JOIN tg_accounts ta ON ta.id = ts.slot_id
       WHERE dq.status = 'pending' AND dq.next_retry_at <= ?
       ORDER BY dq.id ASC
       LIMIT 1
@@ -1874,195 +1570,4 @@ export class ToingDb {
     };
   }
 
-  // ── Harvested numbers (OTP bot "Active Numbers" panel) ─────────────────────
-  // Harvest ke waqt hi cooldown check hota hai: jo number pehle se used/block
-  // hai wo `status = 'cooldown_skip'` ke saath save hota hai (record rehta hai
-  // lekin OTP lane use nahi karti), baaki `pool` me jaate hain.
-  saveHarvestedNumbers(numbers = [], { sourceLabel = '', now = Date.now(), service = 'toing' } = {}) {
-    const svc = normalizeService(service);
-    const list = [];
-    const seen = new Set();
-    for (const raw of numbers || []) {
-      const phone = normalizePhone10(raw);
-      if (!phone || seen.has(phone)) continue;
-      seen.add(phone);
-      list.push(phone);
-    }
-    if (!list.length) return { saved: 0, kept: 0, filtered: 0, total: 0 };
-
-    let kept = 0;
-    let filtered = 0;
-    this.withTransaction(() => {
-      const ins = this.db.prepare(`
-        INSERT INTO harvested_numbers (phone, source_label, status, page_no, harvested_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(phone) DO UPDATE SET
-          source_label = excluded.source_label,
-          status = CASE
-            WHEN harvested_numbers.status = 'done' THEN harvested_numbers.status
-            ELSE excluded.status
-          END,
-          harvested_at = excluded.harvested_at
-      `);
-      for (const phone of list) {
-        const blocked = this.isPhoneBlocked(phone, now, { ignoreAlreadyRegistered: false, service: svc });
-        const status = blocked ? 'cooldown_skip' : 'pool';
-        if (blocked) filtered += 1; else kept += 1;
-        ins.run(phone, String(sourceLabel || ''), status, 0, now);
-      }
-    });
-
-    const total = Number(this.db.prepare('SELECT COUNT(*) AS c FROM harvested_numbers').get()?.c || 0);
-    return { saved: list.length, kept, filtered, total };
-  }
-
-  // Harvest ke abhi tak try na hue (ya retry-able) numbers — OTP lane inhe leti hai.
-  listHarvestedPool({ limit = 50, now = Date.now(), includeFailed = false, service = 'toing' } = {}) {
-    const svc = normalizeService(service);
-    const statuses = includeFailed ? ['pool', 'otp_fail'] : ['pool'];
-    const ph = statuses.map(() => '?').join(', ');
-    const rows = this.db.prepare(`
-      SELECT phone, status, otp_ok_count, otp_fail_count
-      FROM harvested_numbers
-      WHERE status IN (${ph})
-      ORDER BY otp_ok_count DESC, harvested_at ASC
-      LIMIT ?
-    `).all(...statuses, Math.max(1, Number(limit) || 50));
-    return rows
-      .map((r) => ({ phone: String(r.phone), status: String(r.status) }))
-      .filter((r) => !this.isPhoneBlocked(r.phone, now, { ignoreAlreadyRegistered: false, service: svc }));
-  }
-
-  markHarvestedResult(phone, { status = 'otp_fail', error = '', now = Date.now() } = {}) {
-    const p = normalizePhone10(phone);
-    if (!p) return { ok: false };
-    const row = this.db.prepare('SELECT * FROM harvested_numbers WHERE phone = ?').get(p);
-    if (!row) return { ok: false, reason: 'not_harvested' };
-    if (status === 'done') {
-      this.db.prepare(`
-        UPDATE harvested_numbers
-        SET status = 'done', otp_ok_count = otp_ok_count + 1, last_tried_at = ?, last_error = ''
-        WHERE phone = ?
-      `).run(now, p);
-    } else {
-      this.db.prepare(`
-        UPDATE harvested_numbers
-        SET status = ?, otp_fail_count = otp_fail_count + 1, last_tried_at = ?, last_error = ?
-        WHERE phone = ?
-      `).run(String(status), now, String(error || '').slice(0, 160), p);
-    }
-    return { ok: true };
-  }
-
-  getHarvestSummary() {
-    const rows = this.db.prepare(`
-      SELECT status, COUNT(*) AS c FROM harvested_numbers GROUP BY status
-    `).all();
-    const byStatus = {};
-    for (const r of rows) byStatus[String(r.status)] = Number(r.c || 0);
-    const total = Object.values(byStatus).reduce((a, b) => a + b, 0);
-    const last = this.db.prepare('SELECT MAX(harvested_at) AS t FROM harvested_numbers').get();
-    return { total, byStatus, lastHarvestAt: Number(last?.t || 0) };
-  }
-
-  clearHarvestedNumbers({ statuses = null } = {}) {
-    if (!statuses || !statuses.length) {
-      const res = this.db.prepare('DELETE FROM harvested_numbers').run();
-      return Number(res.changes || 0);
-    }
-    const ph = statuses.map(() => '?').join(', ');
-    const res = this.db.prepare(`DELETE FROM harvested_numbers WHERE status IN (${ph})`).run(...statuses);
-    return Number(res.changes || 0);
-  }
-}
-
-// Parse flexible bulk import text:
-//   - JSON array: [{"label":"acc1","otpBot":"hathi","session":"1BV..."}]
-//   - Line format:
-//       1BVts...                      -> auto label, default bot
-//       acc1|1BVts...                 -> label + session
-//       acc1|hermes|1BVts...          -> label + otpBot + session
-export function parseBulkSessionsInput(rawText = '', { defaultOtpBot = 'hathi' } = {}) {
-  const text = String(rawText || '').trim();
-  if (!text) return [];
-
-  if (text.startsWith('[') || text.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(text);
-      const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.accounts) ? parsed.accounts : [parsed]);
-      return arr
-        .map((item) => {
-          if (typeof item === 'string') return { session: item.trim(), otpBot: defaultOtpBot };
-          if (!item || typeof item !== 'object') return null;
-          const session = String(item.session || item.stringSession || item.TELEGRAM_SESSION || '').trim();
-          if (!session) return null;
-          return {
-            session,
-            label: String(item.label || item.name || '').trim(),
-            otpBot: normalizeOtpBotProfileId(item.otpBot || item.otp_bot || item.bot || defaultOtpBot),
-            apiId: Number(item.apiId || item.api_id || 0) || 0,
-            apiHash: String(item.apiHash || item.api_hash || '').trim(),
-          };
-        })
-        .filter(Boolean);
-    } catch {
-      // fall through to line parser
-    }
-  }
-
-  const out = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const parts = line.split('|').map((s) => s.trim());
-    if (parts.length >= 3) {
-      out.push({
-        label: parts[0],
-        otpBot: normalizeOtpBotProfileId(parts[1] || defaultOtpBot),
-        session: parts.slice(2).join('|').trim(),
-      });
-    } else if (parts.length === 2) {
-      // Could be label|session OR bot|session
-      const maybeBot = parts[0].toLowerCase();
-      if (['hathi', 'hermes', 'chauhan'].includes(maybeBot)) {
-        out.push({ label: '', otpBot: maybeBot, session: parts[1] });
-      } else {
-        out.push({ label: parts[0], otpBot: defaultOtpBot, session: parts[1] });
-      }
-    } else {
-      // Strip optional env prefix like TELEGRAM_SESSION_2=1BV...
-      const eqIdx = line.indexOf('=');
-      const session = eqIdx > 0 && /^[A-Z0-9_]+$/.test(line.slice(0, eqIdx).trim())
-        ? line.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '')
-        : line;
-      out.push({ label: '', otpBot: defaultOtpBot, session });
-    }
-  }
-  return out;
-}
-
-export function bootstrapEnvSessions(db, env = process.env, { defaultOtpBot = 'hathi', maxSlots = 50 } = {}) {
-  const candidates = [];
-  const rawJson = String(env?.TG_SESSIONS_JSON || '').trim();
-  if (rawJson) {
-    candidates.push(...parseBulkSessionsInput(rawJson, { defaultOtpBot }));
-  }
-  for (let i = 0; i < maxSlots; i++) {
-    const suffix = i === 0 ? '' : `_${i + 1}`;
-    const session = String(env?.[`TELEGRAM_SESSION${suffix}`] || env?.[`TG_SESSION${suffix}`] || '').trim();
-    if (!session) continue;
-    const apiId = Number(env?.[`TELEGRAM_API_ID${suffix}`] || env?.[`TG_API_ID${suffix}`] || 0) || 0;
-    const apiHash = String(env?.[`TELEGRAM_API_HASH${suffix}`] || env?.[`TG_API_HASH${suffix}`] || '').trim();
-    const otpBot = String(env?.[`OTP_BOT${suffix}`] || defaultOtpBot).trim();
-    candidates.push({
-      session,
-      label: `Env-${String(i + 1).padStart(2, '0')}`,
-      apiId,
-      apiHash,
-      otpBot,
-    });
-  }
-  if (!candidates.length) return { added: 0, duplicates: 0 };
-  const res = db.importAccountsBulk(candidates, { defaultOtpBot, maxSlots });
-  return { added: res.added.length, duplicates: res.duplicates.length };
 }

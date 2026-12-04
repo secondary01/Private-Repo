@@ -10,7 +10,7 @@ import {
   otpLengthRange,
   isForeignProviderSender,
   extractCodeNearSender,
-  parseOtpBotText,
+  parseOtpCardText,
 } from '../src/otp-parser.js';
 import { normalizeService, SERVICES } from '../src/db.js';
 
@@ -182,7 +182,7 @@ test('Zepto: sender detect hota hai (zepto / zpto typos)', () => {
 
 test('Zepto: 4-digit OTP SMS se nikalta hai', () => {
   assert.equal(extractCodeNearSender('[CP-zepto-S] OTP: 5363', 'CP-zepto-S'), '5363');
-  const parsed = parseOtpBotText('[CP-zepto-S] ▪ ᴏᴛᴘ: 9137\nᴛɪᴍᴇ: 01-12-2026');
+  const parsed = parseOtpCardText('[CP-zepto-S] ▪ ᴏᴛᴘ: 9137\nᴛɪᴍᴇ: 01-12-2026');
   assert.equal(parsed?.code, '9137');
 });
 
@@ -232,7 +232,7 @@ const REAL_CARD = `━[ 📞 ʏᴏᴜʀ ɴᴜᴍʙᴇʀ ]━
 
 test('Zepto: asli panel card — sender JM-ZEPTOO-T + OTP 055902', () => {
   assert.equal(isZeptoSender('JM-ZEPTOO-T'), true);
-  const parsed = parseOtpBotText(REAL_CARD);
+  const parsed = parseOtpCardText(REAL_CARD);
   assert.equal(parsed.phone, '7972304127');
   assert.equal(parsed.code, '055902'); // leading zero bacha rahe
   assert.equal(parsed.sender, 'JM-ZEPTOO-T');
@@ -252,7 +252,7 @@ test('Zepto: leading-zero 6-digit OTP valid hai (Number me convert nahi)', () =>
   assert.equal(isValidOtpCode('055902', 'zepto'), true);
   assert.equal(isValidOtpCode('055902', ''), true);
   // string hi rehna chahiye — kabhi number banake 55902 na ho
-  const parsed = parseOtpBotText(REAL_CARD);
+  const parsed = parseOtpCardText(REAL_CARD);
   assert.equal(typeof parsed.code, 'string');
   assert.equal(parsed.code.length, 6);
 });
@@ -314,22 +314,4 @@ test('Zepto: doosri service ka sender card is provider par reject hota hai', () 
   // Unknown sender -> block nahi (kai panel brand nahi likhte)
   assert.equal(isForeignProviderSender('AX-123456-S', 'zepto'), false);
   assert.equal(isForeignProviderSender('', 'zepto'), false);
-});
-
-test('Zepto: slot-client provider-aware candidate filter lagata hai', () => {
-  const src = readFileSync(new URL('../src/telegram-slot-client.js', import.meta.url), 'utf8');
-  assert.match(src, /isForeignProviderSender/, 'sender brand filter');
-  assert.match(src, /_readOtpCandidatesUnlocked\(phone, \{ forceFetch = false, provider = '' \} = \{\}\)/);
-  const worker = readFileSync(new URL('../src/slot-worker.js', import.meta.url), 'utf8');
-  assert.match(worker, /provider: this\._providerTag\(\)/, 'slot-worker provider pass kare');
-});
-
-test('Zepto: slot-worker verify fail par claim release karta hai', () => {
-  const src = readFileSync(new URL('../src/slot-worker.js', import.meta.url), 'utf8');
-  // verify_failed branch me releaseClaim hona chahiye
-  const idx = src.indexOf("reason: 'verify_failed'");
-  assert.ok(idx > 0);
-  const after = src.slice(idx, idx + 1400);
-  assert.match(after, /releaseClaim/, 'verify fail par claim chhoote');
-  assert.match(src, /isForeignProviderSender/);
 });

@@ -6,8 +6,8 @@
 //    - if registered === false: fresh account -> is_new: true
 // 2. send_otp -> POST /api/auth/send_otp { mobile }
 //    - returns { success: true, sid, tid, device_id, mobile }
-// 3. Poll OTP from Telegram OTP Bot (Hathi / Hermes)
-//    - waitForTelegramOtpCode(phone, { timeoutMs: 20000, refreshMs: 2500, shouldAbort })
+// 3. Poll OTP from Firebase SMS inbox
+//    - waitForOtpCode(phone, { timeoutMs: 35000, pollMs: 1500, shouldAbort })
 // 4. verify_otp -> POST /api/auth/verify_otp { mobile, otp, sid, tid, device_id, is_new }
 //    - with header x-user-key: <TOING_ACCESS_KEY>
 // 5. export session -> POST /api/accounts/{mobile}/export
@@ -15,10 +15,9 @@
 // 6. importSessionJson & deliver via sendSession & save to session file
 
 import {
-  waitForTelegramOtpCode,
-  discardCurrentTelegramNumber,
-  captureTelegramOtpWatermark,
-} from './telegram-otp-source.js';
+  snapshotSeenOtpState,
+  waitForOtpCode,
+} from './firebase-numbers.js';
 import {
   importSessionJson,
   getDb,
@@ -93,7 +92,6 @@ export async function processSingleNumberViaToingPro({
       const until = cooldown.cooldownUntilMs
         ? new Date(cooldown.cooldownUntilMs).toISOString()
         : 'unknown';
-      discardCurrentTelegramNumber(phone);
       return {
         ok: false,
         kind: 'deferred_number_cooldown',
@@ -104,13 +102,11 @@ export async function processSingleNumberViaToingPro({
   }
 
   const { baseUrl, accessKey } = getToingConfig();
-  const botProfile = String(otpCfg?.otpBotProfile || getSetting('otpBotProfile') || 'hermes').toLowerCase();
-  const botLabel = botProfile === 'hathi' ? '@Hathi_otp_bot (Elephant 🐘)' : '@HermeshuOTPROBOT (Hermes 📨)';
 
   await say([
     `🌐 <b>TOING PRO WEB SIGNUP</b>`,
     `📱 Mobile: <code>${phone}</code>`,
-    `🤖 OTP Bot: <b>${botLabel}</b>`,
+    `📨 OTP Source: <b>Firebase SMS inbox</b>`,
     `⏳ Checking number status on Toing Pro Web…`,
   ].join('\n'));
 
@@ -179,23 +175,24 @@ export async function processSingleNumberViaToingPro({
   if (aborted()) return abortResult('after_send_otp');
 
   // 3. Poll OTP from Telegram Bot
-  const otpTimeoutMs = Number(otpCfg?.telegramOtpTimeoutMs || getSetting('telegramOtpTimeoutMs') || 35000);
-  const otpRefreshMs = Number(otpCfg?.telegramOtpRefreshMs || getSetting('telegramOtpRefreshMs') || 3500);
+  const otpTimeoutMs = Number(otpCfg?.timeoutMs || getSetting('otpTimeoutMs') || 35000);
+  const otpPollMs = Number(otpCfg?.pollMs || getSetting('otpPollMs') || 1500);
 
   await say([
     `🌐 <b>TOING PRO WEB SIGNUP</b>`,
     `📱 Mobile: <code>${phone}</code>`,
     `⏳ OTP bhej diya gaya hai!`,
-    `🤖 <b>${botLabel}</b> se OTP lene ka intezar kar raha hoon (${Math.round(otpTimeoutMs / 1000)}s budget)…`,
+    `📨 <b>Firebase SMS inbox</b> se OTP lene ka intezar kar raha hoon (${Math.round(otpTimeoutMs / 1000)}s budget)…`,
   ].join('\n'));
 
   let otpCode = '';
   try {
-    const baseline = await captureTelegramOtpWatermark(phone).catch(() => null);
-    const otpRes = await waitForTelegramOtpCode(phone, {
+    const baseline = await snapshotSeenOtpState(phone, { deviceIds: entry?.deviceId ? [entry.deviceId] : null }).catch(() => null);
+    const otpRes = await waitForOtpCode(phone, {
       timeoutMs: otpTimeoutMs,
-      refreshMs: otpRefreshMs,
-      baseline,
+      pollMs: otpPollMs,
+      excludeIds: baseline,
+      deviceIds: entry?.deviceId ? [entry.deviceId] : null,
       shouldAbort: () => aborted(),
     });
     otpCode = String(otpRes?.code || '').trim();
@@ -206,7 +203,6 @@ export async function processSingleNumberViaToingPro({
   if (aborted()) return abortResult('after_otp_poll');
 
   if (!otpCode || !/^\d{6}$/.test(otpCode)) {
-    discardCurrentTelegramNumber(phone);
     return {
       ok: false,
       kind: 'failed_otp_timeout',

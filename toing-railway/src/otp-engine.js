@@ -597,7 +597,7 @@ export class OtpEngine {
         const cfg2 = this.getRuntimeConfig();
         this.db.commitCompletedSignup({
           phone, slotId: -1,
-          otpBot: `otp-engine:${mode}`,
+          otpSource: `otp-engine:${mode}`,
           isNew: activeIsNew,
           exportObj: exp.exportObj,
           // File ka naam provider se — Blinkit se bana JSON blinkit-*.json

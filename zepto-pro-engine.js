@@ -3,7 +3,7 @@
 // Mirrors the Toing Pro Web engine for Zepto Pro (storelex.store/zzbot).
 // Live API contract (from https://storelex.store/zzbot/openapi.json):
 //   1. POST /api/login/otp    { mobile }            -> OTP bhejta hai (Zepto)
-//   2. OTP Telegram OTP Bot (Hathi / Hermes) se poll hota hai
+//   2. OTP Firebase SMS inbox se poll hota hai
 //   3. POST /api/login/verify { mobile, otp }       -> session link hoti hai
 //   4. POST /api/accounts/{mobile}/export           -> session JSON export
 //   5. importSessionJson -> session file -> sendSession -> ledger/vault
@@ -15,10 +15,9 @@
 // spec me sirf { mobile } aur { mobile, otp } bodies hain.
 
 import {
-  waitForTelegramOtpCode,
-  discardCurrentTelegramNumber,
-  captureTelegramOtpWatermark,
-} from './telegram-otp-source.js';
+  snapshotSeenOtpState,
+  waitForOtpCode,
+} from './firebase-numbers.js';
 import {
   importSessionJson,
   getDb,
@@ -142,7 +141,6 @@ export async function processSingleNumberViaZeptoPro({
       const until = cooldown.cooldownUntilMs
         ? new Date(cooldown.cooldownUntilMs).toISOString()
         : 'unknown';
-      discardCurrentTelegramNumber(phone);
       return {
         ok: false,
         kind: 'deferred_number_cooldown',
@@ -162,13 +160,11 @@ export async function processSingleNumberViaZeptoPro({
     };
   }
 
-  const botProfile = String(otpCfg?.otpBotProfile || getSetting('otpBotProfile') || 'hermes').toLowerCase();
-  const botLabel = botProfile === 'hathi' ? '@Hathi_otp_bot (Elephant 🐘)' : '@HermeshuOTPROBOT (Hermes 📨)';
 
   await say([
     `🛒 <b>ZEPTO PRO SIGNUP</b>`,
     `📱 Mobile: <code>${phone}</code>`,
-    `🤖 OTP Bot: <b>${botLabel}</b>`,
+    `📨 OTP Source: <b>Firebase SMS inbox</b>`,
     `🚀 Zepto gateway se OTP bhej raha hoon…`,
   ].join('\n'));
 
@@ -191,24 +187,25 @@ export async function processSingleNumberViaZeptoPro({
 
   if (aborted()) return abortResult('after_send_otp');
 
-  // 2. Poll OTP from Telegram Bot (Hathi / Hermes)
-  const otpTimeoutMs = Number(otpCfg?.telegramOtpTimeoutMs || getSetting('telegramOtpTimeoutMs') || 35000);
-  const otpRefreshMs = Number(otpCfg?.telegramOtpRefreshMs || getSetting('telegramOtpRefreshMs') || 3500);
+  // 2. Poll OTP from Firebase SMS inbox
+  const otpTimeoutMs = Number(otpCfg?.timeoutMs || getSetting('otpTimeoutMs') || 35000);
+  const otpPollMs = Number(otpCfg?.pollMs || getSetting('otpPollMs') || 1500);
 
   await say([
     `🛒 <b>ZEPTO PRO SIGNUP</b>`,
     `📱 Mobile: <code>${phone}</code>`,
     `⏳ OTP bhej diya gaya hai!`,
-    `🤖 <b>${botLabel}</b> se OTP lene ka intezar kar raha hoon (${Math.round(otpTimeoutMs / 1000)}s budget)…`,
+    `📨 <b>Firebase SMS inbox</b> se OTP lene ka intezar kar raha hoon (${Math.round(otpTimeoutMs / 1000)}s budget)…`,
   ].join('\n'));
 
   let otpCode = '';
   try {
-    const baseline = await captureTelegramOtpWatermark(phone).catch(() => null);
-    const poll = await waitForTelegramOtpCode(phone, {
+    const baseline = await snapshotSeenOtpState(phone, { deviceIds: entry?.deviceId ? [entry.deviceId] : null }).catch(() => null);
+    const poll = await waitForOtpCode(phone, {
       timeoutMs: otpTimeoutMs,
-      refreshMs: otpRefreshMs,
-      baseline,
+      pollMs: otpPollMs,
+      excludeIds: baseline,
+      deviceIds: entry?.deviceId ? [entry.deviceId] : null,
       shouldAbort: () => aborted(),
     });
     otpCode = String(poll?.code || '').trim();
@@ -219,7 +216,6 @@ export async function processSingleNumberViaZeptoPro({
   if (aborted()) return abortResult('after_otp_poll');
 
   if (!otpCode || !/^\d{4,6}$/.test(otpCode)) {
-    discardCurrentTelegramNumber(phone);
     return {
       ok: false,
       kind: 'failed_otp_timeout',

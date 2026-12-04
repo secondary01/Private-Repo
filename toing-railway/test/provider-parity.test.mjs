@@ -167,7 +167,7 @@ test('Blinkit session file: bilkul do keys, access_token naam se', async () => {
     const written = db.commitCompletedSignup({
       phone: '6296591407',
       slotId: -1,
-      otpBot: 'otp-engine:signup',
+      otpSource: 'otp-engine:signup',
       isNew: true,
       exportObj: {
         provider: 'blinkit',
@@ -249,7 +249,7 @@ test('Blinkit getStats dashboard-compatible shape deta hai', () => {
   for (const k of toingKeys) assert.ok(k in st, `dashboard ${k} padhta hai`);
 });
 
-test('SlotManager dashboard snapshot provider stats par crash nahi hota', () => {
+test('Dashboard provider stats par crash nahi hota', () => {
   // Aisa provider jo getStats hi nahi deta (sabse bura case)
   const brokenProvider = {
     checkMobile: async () => ({ ok: true }),
@@ -258,7 +258,7 @@ test('SlotManager dashboard snapshot provider stats par crash nahi hota', () => 
     exportAccount: async () => ({ ok: true }),
     // getStats missing
   };
-  // Sirf shape check — actual SlotManager ko DB chahiye
+  // Sirf shape check — actual engine snapshot ko DB chahiye
   const safe = (provider) => {
     const rawStats = provider?.getStats?.() || {};
     return {

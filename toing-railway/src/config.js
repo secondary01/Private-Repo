@@ -7,8 +7,6 @@ export const APP_ROOT = path.resolve(__dirname, '..');
 
 export const DEFAULT_TOING_BASE_URL = 'https://storelex.store/toing_web';
 export const DEFAULT_TOING_ACCESS_KEY = 'TNG-6BMI-SHBL-OOLY';
-export const DEFAULT_MAX_SLOTS = 50;
-
 function envInt(env, key, fallback, min = 0, max = Number.MAX_SAFE_INTEGER) {
   const raw = env?.[key];
   if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
@@ -64,28 +62,14 @@ export function loadConfig(env = process.env) {
 
     vaultEncryptionKey: String(env.VAULT_ENCRYPTION_KEY || '').trim(),
 
-    telegramApiId: envInt(env, 'TELEGRAM_API_ID', 0, 0),
-    telegramApiHash: String(env.TELEGRAM_API_HASH || '').trim(),
-
     toingBaseUrl: String(env.TOING_PRO_BASE_URL || DEFAULT_TOING_BASE_URL).trim().replace(/\/+$/, ''),
     toingAccessKeys: toingKeys.length ? toingKeys : [DEFAULT_TOING_ACCESS_KEY],
     toingHttpConcurrency: envInt(env, 'TOING_HTTP_CONCURRENCY', 20, 1, 100),
 
-    defaultOtpBot: String(env.DEFAULT_OTP_BOT || 'hathi').trim().toLowerCase(),
     otpTimeoutMs: envInt(env, 'OTP_TIMEOUT_MS', 30_000, 5_000, 120_000),
-    otpRefreshMs: envInt(env, 'OTP_REFRESH_MS', 2_200, 800, 10_000),
     claimTimeoutMs: envInt(env, 'CLAIM_TIMEOUT_MS', 25_000, 4_000, 120_000),
-    autoFailoverBots: envBool(env, 'AUTO_FAILOVER_BOTS', false),
-    poolRotateThreshold: envInt(env, 'POOL_ROTATE_THRESHOLD', 12, 3, 100),
     skipRegistered: envBool(env, 'SKIP_REGISTERED', false),
     otpTimeoutCooldownMin: envInt(env, 'OTP_TIMEOUT_COOLDOWN_MIN', 10, 0, 1440),
-
-    maxSlots: envInt(env, 'MAX_SLOTS', DEFAULT_MAX_SLOTS, 1, 100),
-    bootBatchSize: envInt(env, 'BOOT_BATCH_SIZE', 5, 1, 25),
-    bootBatchDelayMs: envInt(env, 'BOOT_BATCH_DELAY_MS', 1_500, 100, 15_000),
-    slotStuckTimeoutMs: envInt(env, 'SLOT_STUCK_TIMEOUT_MS', 75_000, 20_000, 300_000),
-    slotJitterMinMs: envInt(env, 'SLOT_JITTER_MIN_MS', 250, 0, 10_000),
-    slotJitterMaxMs: envInt(env, 'SLOT_JITTER_MAX_MS', 900, 0, 20_000),
 
     deliveryChatId: String(env.DELIVERY_CHAT_ID || '').trim(),
     deliveryGapMs: envInt(env, 'DELIVERY_GAP_MS', 1_050, 250, 10_000),
@@ -101,7 +85,7 @@ export function loadConfig(env = process.env) {
     // 'toing'   = Toing API (default)
     // 'blinkit' = Blinkit Pro (storelex.store/webapp)
     // 'zepto'   = Zepto Pro   (storelex.store/zzbot)
-    // Registry me hone par engine/slots usi client par chalte hain.
+    // Registry me hone par engine usi client par chalta hai.
     otpProvider: String(env.OTP_PROVIDER || 'toing').toLowerCase(),
     blinkitBaseUrl: env.BLINKIT_PRO_BASE_URL || 'https://storelex.store/webapp',
     blinkitAccessKey: env.BLINKIT_ACCESS_KEY || '',
