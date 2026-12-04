@@ -6189,6 +6189,20 @@ async function maybeAutoResumeBatch() {
 // Telegram ready hone ke ~25s baad ek hi baar check (polling ke saath parallel).
 setTimeout(() => { void maybeAutoResumeBatch(); }, 25_000).unref?.();
 
+// 📋 Bot commands register karo taaki Telegram clients me chaar-bindi wala
+// commands menu button dikhe (is ke bina button aata hi nahi).
+bot.telegram.setMyCommands([
+  { command: 'start', description: 'Open the main menu' },
+  { command: 'status', description: 'Show batch status' },
+  { command: 'diag', description: 'Run a health check' },
+  { command: 'session', description: 'Show fresh JSON for a number' },
+  { command: 'world', description: 'Check the World Bot screen' },
+  { command: 'shopstock', description: 'Show shop bot stock' },
+  { command: 'help', description: 'Help and commands' },
+  { command: 'revoke', description: 'Revoke a user (owner only)' },
+]).then(() => console.log('[FreshBot] bot commands registered'))
+  .catch((e) => console.warn('[FreshBot] setMyCommands failed:', e?.message || e));
+
 let conflictAttempts = 0;
 let transientLaunchAttempts = 0;
 for (let attempt = 1; ; attempt++) {
