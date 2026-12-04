@@ -344,6 +344,22 @@ async function askAdminForApproval(ctx) {
 // ---------------------------------------------------------------------------
 const kb = (rows) => ({ parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: rows } });
 
+// ⌨️ Hardcoded custom buttons — neeche wala reply keyboard (GoldDrop/GDX style).
+// Telegram me ek message par ek hi reply_markup hota hai, isliye ye keyboard
+// /start par inline card se alag message ke saath bheja jata hai; ek baar
+// bhejne ke baad chat me bana rehta hai (is_persistent).
+const replyKb = () => ({ reply_markup: {
+  keyboard: [
+    [{ text: '📊 Status' }, { text: '▶️ Start All' }],
+    [{ text: '🔗 Links' }, { text: '📋 Logs' }],
+    [{ text: '🎯 Hits' }, { text: '⚙️ Settings' }],
+    [{ text: '⏹ Stop All' }, { text: '🌐 Proxy' }],
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+  input_field_placeholder: 'Menu se chuno…',
+} });
+
 // ---------------------------------------------------------------------------
 // 🔍 Pro-X V3 Numbers/OTP — panel ke API endpoints se seedha (koi helper bot
 // nahi). Token sirf env se: PROX_DASHBOARD_TOKEN
@@ -1103,10 +1119,12 @@ function startSourceCard() {
 async function showStartSourcePicker(ctx) {
   if (!(await gate(ctx))) return;
   if (isAutopilotRunning()) {
-    await ctx.answerCbQuery('Pehle se chal raha hai!', { show_alert: true }).catch(() => {});
+    // message-update (reply keyboard) par answerCbQuery sync throw karta hai.
+    if (ctx.callbackQuery) await ctx.answerCbQuery('Pehle se chal raha hai!', { show_alert: true }).catch(() => {});
+    else await ctx.reply('▶️ Batch pehle se chal raha hai!', kb(stopRows())).catch(() => {});
     return;
   }
-  await ctx.answerCbQuery().catch(() => {});
+  if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => {});
   const text = startSourceCard();
   const rows = startSourceChoiceRows();
   await ctx.editMessageText(text, kb(rows))
@@ -1236,8 +1254,9 @@ bot.start(async (ctx) => {
     return;
   }
   await ctx.reply(startCard(), kb(isAutopilotRunning() ? stopRows() : startRows())).catch(() => {});
-  // Purana (stale) reply keyboard hatao — neeche wala keyboard ab nahi chahiye.
-  await ctx.reply('⌨️ Purana keyboard hata diya.', { reply_markup: { remove_keyboard: true } }).catch(() => {});
+  // Neeche wala hardcoded reply keyboard — inline card ke saath ek hi
+  // message par nahi ja sakta, isliye alag message.
+  await ctx.reply('👇 Menu neeche hai — button dabao:', replyKb()).catch(() => {});
 });
 
 // 🛂 Access request — sirf OWNER approve/deny kar sakta hai.
@@ -2447,12 +2466,17 @@ bot.action('ap_src_delete_all_yes', async (ctx) => {
     .catch(async () => { await ctx.reply(text, kb(rows)).catch(() => {}); });
 });
 
-bot.action('ap_stop', async (ctx) => {
+async function showStop(ctx) {
   if (!(await gate(ctx))) return;
   const stopped = requestAutopilotStop('manual');
-  await ctx.answerCbQuery(stopped ? '⏹ STOP signal bhej diya…' : 'Kuch chal nahi raha.').catch(() => {});
-  if (stopped) await ctx.editMessageText('⏹ <b>Stop ho raha hai…</b> current number complete hoke ruk jayega.', kb(idleRows())).catch(() => {});
-});
+  if (ctx.callbackQuery) await ctx.answerCbQuery(stopped ? '⏹ STOP signal bhej diya…' : 'Kuch chal nahi raha.').catch(() => {});
+  const stopText = stopped
+    ? '⏹ <b>Stop ho raha hai…</b> current number complete hoke ruk jayega.'
+    : 'Kuch chal nahi raha.';
+  await ctx.editMessageText(stopText, kb(idleRows()))
+    .catch(async () => { await ctx.reply(stopText, kb(idleRows())).catch(() => {}); });
+}
+bot.action('ap_stop', showStop);
 bot.action('prem_batch_stop', async (ctx) => {
   if (!(await gate(ctx))) return;
   const stopped = requestAutopilotStop('manual');
@@ -2484,14 +2508,15 @@ async function skipCurrentNumber(ctx) {
 bot.action('ap_skip_current', skipCurrentNumber);
 bot.action('prem_batch_skip_current', skipCurrentNumber);
 
-bot.action('ap_status', async (ctx) => {
+async function showStatus(ctx) {
   if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
+  if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => {});
   const snap = getAutopilotSnapshot();
   const text = snap.running ? runningCard(snap) : (snap.finishedAt ? summaryCard(snap) : startCard());
   await ctx.editMessageText(text, kb(snap.running ? stopRows() : idleRows()))
     .catch(async () => { await ctx.reply(text, kb(snap.running ? stopRows() : idleRows())).catch(() => {}); });
-});
+}
+bot.action('ap_status', showStatus);
 bot.action('prem_batch_status', async (ctx) => {
   if (!(await gate(ctx))) return;
   await ctx.answerCbQuery().catch(() => {});
@@ -2507,8 +2532,8 @@ bot.action('ap_home', async (ctx) => {
   const text = startCard();
   await ctx.editMessageText(text, kb(isAutopilotRunning() ? stopRows() : startRows()))
     .catch(async () => { await ctx.reply(text, kb(isAutopilotRunning() ? stopRows() : startRows())).catch(() => {}); });
-  // Purana (stale) reply keyboard hatao — neeche wala keyboard ab nahi chahiye.
-  await ctx.reply('⌨️ Purana keyboard hata diya.', { reply_markup: { remove_keyboard: true } }).catch(() => {});
+  // Neeche wala hardcoded reply keyboard dobara bhejo (hide hua ho to wapas aaye).
+  await ctx.reply('👇 Menu neeche hai — button dabao:', replyKb()).catch(() => {});
 });
 
 // 🔍 Pro-X V3 Numbers/OTP — endpoints se live fetch, Refresh se dobara.
@@ -3028,26 +3053,29 @@ const editOrSend = async (ctx, text, rows) => {
     .catch(async () => { await ctx.reply(text, kb(rows)).catch(() => {}); });
 };
 
-bot.action('ap_settings', async (ctx) => {
+async function showSettings(ctx) {
   if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
+  if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => {});
   await editOrSend(ctx, settingsCard(), settingsRows());
-});
+}
+bot.action('ap_settings', showSettings);
 
-bot.action('ap_diag', async (ctx) => {
+async function showDiag(ctx) {
   if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery('🩺 Checking…').catch(() => {});
+  if (ctx.callbackQuery) await ctx.answerCbQuery('🩺 Checking…').catch(() => {});
   await editOrSend(ctx, '🩺 Check kar raha hoon… (pool test me ~15s lag sakta hai)', [[{ text: '↩️ Settings', callback_data: 'ap_settings', style: 'primary' }]]);
   const text = await diagCard();
   await editOrSend(ctx, text, [[{ text: '↩️ Settings', callback_data: 'ap_settings', style: 'primary' }]]);
-});
+}
+bot.action('ap_diag', showDiag);
 
-bot.action('ap_sources', async (ctx) => {
+async function showSources(ctx) {
   if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
+  if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => {});
   const { text, rows } = sourcesCard();
   await editOrSend(ctx, text, rows);
-});
+}
+bot.action('ap_sources', showSources);
 
 bot.action(/^ap_sources_p(\d+)$/, async (ctx) => {
   if (!(await gate(ctx))) return;
@@ -3197,9 +3225,9 @@ bot.action('ap_src_upload', async (ctx) => {
 // ---------------------------------------------------------------------------
 // 🔀 Proxy handlers — add (text input) / toggle / delete / rotation on-off
 // ---------------------------------------------------------------------------
-bot.action('ap_proxies', async (ctx) => {
+async function showProxies(ctx) {
   if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
+  if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => {});
   // 🌍 World Bot mode: proxy pool ka concept nahi — sirf saaf jawab.
   if (bs.getSetting('accountEngine') === 'worldbot') {
     await editOrSend(ctx, section('🌍 World Bot ON', [
@@ -3211,7 +3239,8 @@ bot.action('ap_proxies', async (ctx) => {
   }
   const { text, rows } = proxiesCard();
   await editOrSend(ctx, text, rows);
-});
+}
+bot.action('ap_proxies', showProxies);
 
 bot.action(/^ap_px_(?!add$|rot$|free$|autotoggle$)([a-f0-9-]{1,10})$/, async (ctx) => {
   if (!(await gate(ctx))) return;
@@ -4122,6 +4151,19 @@ bot.on('text', async (ctx) => {
     await askAdminForApproval(ctx);
     return;
   }
+  // ⌨️ Reply-keyboard buttons (hardcoded custom buttons) — plain text aate
+  // hain. Pending-input check se PEHLE route karo taaki button hamesha kaam
+  // kare; baaki text neeche pending handlers ko jaata hai.
+  const kbText = String(ctx.message?.text || '').trim();
+  if (kbText === '📊 Status') { await showStatus(ctx); return; }
+  if (kbText === '▶️ Start All') { await showStartSourcePicker(ctx); return; }
+  if (kbText === '⏹ Stop All') { await showStop(ctx); return; }
+  if (kbText === '🔗 Links') { await showSources(ctx); return; }
+  if (kbText === '🎯 Hits') { await showProxies(ctx); return; }
+  if (kbText === '⚙️ Settings') { await showSettings(ctx); return; }
+  if (kbText === '🌐 Proxy') { await showProxies(ctx); return; }
+  if (kbText === '📋 Logs') { await showDiag(ctx); return; }
+
   const st = pending.get(uid);
   if (!st) return;
   const rawMessageText = String(ctx.message?.text || '');
