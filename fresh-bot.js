@@ -3738,7 +3738,7 @@ bot.action('ap_setup_proxy_yes', async (ctx) => {
     `<code>http://user:pass@host:port</code>`,
     '',
     `Jaise:`,
-    `<code>http://res-in-sid-qopmefn2:pgw-968e1db878249b7d70e51b0a1b8279758a0a5f6a3c19ac18@gw.proxyrise.com:443</code>`,
+    `<code>http://myuser:mypass@proxy.example.com:8080</code>`,
     '',
     sub('Add hote hi rotation ON ho jayegi. Cancel se wapas settings par.'),
   ].join('\n')), [[{ text: '❌ Cancel', callback_data: 'ap_setup_confirm_cancel', style: 'danger' }]]);
