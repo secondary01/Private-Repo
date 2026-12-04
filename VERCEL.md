@@ -35,7 +35,7 @@ Tab ye 5 cheezein banani padengi (naya project jitna kaam):
 2. **State → Upstash Redis** — `store.js` ke 16 file-writes replace (`data/db.json` hatana)
 3. **Remote Chrome** — `puppeteer.launch()` → `puppeteer.connect(BROWSER_WS_ENDPOINT)` (Browserless/Steel)
 4. **Batch loop → step queue** — `while` loop ki jagah QStash se resumable steps (`api/tick.js`)
-5. **MTProto (Hermes/Hathi) single-writer** — serverless me session conflict, isliye default Firebase OTP
+5. **Firebase OTP default** — serverless me session conflict se bachne ke liye numbers + OTP hamesha Firebase se
 
 Imaandaar expectation: uske baad bhi **10 lanes nahi**, realistically **2–3 lanes**,
 aur speed Render wale setup se slow (~3–5 min/account vs abhi ~1–2 min).

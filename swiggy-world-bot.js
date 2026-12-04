@@ -14,7 +14,7 @@
 //
 // Yahan koi Swiggy API / proxy / WAF solver nahi lagta — Swiggy ka saara kaam
 // ye Telegram bot khud karta hai. Bas uske buttons click karne hain, usi spare
-// Telegram user session se jo OTP bots ke liye pehle se configured hai
+// Telegram user session se jo spare account ke roop me pehle se configured hai
 // (Settings → Add Telegram Account / TELEGRAM_SESSION).
 //
 // Pure helpers (button role, JSON extract, prompt detect) network ke bina
@@ -78,7 +78,7 @@ export const WORLD_BOT_DEFAULTS = {
   otpSendTimeoutMs: 20_000,
   // ⏱ Owner ka naya rule (2026-11-09): "jab baat OTP aur queue ki ho tab bas
   // 20 second" — OTP/queue ka apna chhota budget, baaki sab steps ka koi
-  // limit nahi. (20s = OTP bot app refresh karke code bhejne ka window.)
+  // limit nahi. (20s = OTP Sent confirm hone ka window.)
   queueWaitMs: 20_000,
   // OTP send confirm na ho (aur bot ne Cancel bhi na bheja ho) to number SKIP
   // nahi hota — wahi number itni baar dobara issue hota hai (Login → 2 → number).
@@ -284,7 +284,7 @@ export function worldBotConfig(env = process.env) {
       ? String(env.SWIGGY_WORLD_TRIGGER).trim().toLowerCase()
       : 'auto',
     clickGraceMs: num('SWIGGY_WORLD_CLICK_GRACE_MS', 6_000, 1_000),
-    // OTP inbox (Hermes/Firebase) me code aane ka intezaar — 20s se alag.
+    // OTP inbox (Firebase) me code aane ka intezaar — 20s se alag.
     otpInboxTimeoutMs: Math.max(30_000, Math.min(180_000,
       num('SWIGGY_WORLD_OTP_INBOX_TIMEOUT_MS', 90_000, 30_000))),
     // Same number ko kitni baar dobara issue karna hai (0-2) — OTP send fail par
@@ -1957,7 +1957,7 @@ export async function worldBotLogin({
 
         // Number bhejne se pehle bot ka jawab poora aane do (burst nahi).
         issueBaseline = screenSignature(await settledScreen(client, entity, cfg));
-        // 🔖 OTP bot ka watermark number bhejne se THIK PEHLE — iske baad
+        // 🔖 Firebase inbox ka watermark number bhejne se THIK PEHLE — iske baad
         // aaya/edited code hi is number ka naya OTP hai. (Pehle baseline "OTP
         // Sent" ke baad liya jata tha, isliye jaldi aaya OTP purana gina jata
         // tha aur 90s tak type hi nahi hota tha.)
@@ -2076,7 +2076,7 @@ export async function worldBotLogin({
           kind: 'failed_otp_miss',
           phone: cleanPhone,
           code: 'OTP_SOURCE_EMPTY',
-          reason: otp?.error || 'OTP source (Hermes/Firebase) me is number ka code hi nahi aaya — bot ne type nahi kiya kyunki code hi nahi tha',
+          reason: otp?.error || 'OTP source (Firebase) me is number ka code hi nahi aaya — bot ne type nahi kiya kyunki code hi nahi tha',
         };
       }
       console.log(`[WorldBot] OTP mila (${cleanPhone}) — bot ko type kar raha hoon`);
@@ -2405,7 +2405,7 @@ async function waitForOtpSent({ client, entity, baseline, cfg, shouldAbort }) {
       // par yahan OTP Sent maan lete hain (warna OTP kabhi type hi nahi hota;
       // owner: "ab otp hi enter nahi hota"). Naam/JSON ka jawab baad me
       // alag se handle hota hai, isliye isse kuch nahi bigadta.
-      console.log('[WorldBot] ✅ OTP Sent confirm (blank/media reply, screen khali) — ab OTP bot se code');
+      console.log('[WorldBot] ✅ OTP Sent confirm (blank/media reply, screen khali) — ab Firebase pool se code');
       return { ok: true, kind: 'otpSent', confirmedBy: blankReplyMedia ? 'media-reply' : 'blank-reply' };
     }
     await sleep(Math.max(300, Number(cfg?.pollMs) || WORLD_BOT_DEFAULTS.pollMs));

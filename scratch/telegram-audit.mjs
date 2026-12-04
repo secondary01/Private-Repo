@@ -6,7 +6,7 @@
 // alag-alag test karta hai:
 //   1. connect + authorize (session zinda hai?)
 //   2. getMe (kaun sa account hai)
-//   3. OTP bot ka chat padho (number card + buttons)
+//   3. Spare account ki sehat dekho (connect + authorize + getMe)
 //
 // Output me sirf account ka chhota tag aata hai — poora session kabhi nahi.
 //
@@ -30,7 +30,7 @@ if (!config.configured) {
   process.exit(1);
 }
 
-console.log(`🔍 Audit — ${config.accounts?.length || 1} account(s) · OTP bot @${config.botUsername}`);
+console.log(`🔍 Audit — ${config.accounts?.length || 1} account(s) · spare Telegram account`);
 console.log('   (session value kabhi print nahi hoti; sirf tag)\n');
 
 const rows = await auditTelegramAccounts();

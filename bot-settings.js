@@ -6,19 +6,6 @@
 // Har set pehle validation + clamp — user galat value na daal paye.
 
 import { getDb, saveDb } from './store.js';
-import { getOtpBotProfile } from './otp-bot-profiles.js';
-
-// 🎓 Custom trained bots 'custom_<hex>' id rakhte hain — static enum ke saath
-// allowed hain (existence provider ke through getOtpBotProfile check se).
-const CUSTOM_ID_RE = /^custom_[a-z0-9]{6,24}$/;
-function isKnownOtpBotId(value = '') {
-  const key = String(value || '').trim().toLowerCase();
-  if (!key) return false;
-  if (['hermes', 'hathi', 'chauhan'].includes(key)) return true;
-  if (!CUSTOM_ID_RE.test(key)) return false;
-  // Provider se resolve ho raha hai ya nahi (delete ho gaya bot → false).
-  try { return getOtpBotProfile(key)?.id === key; } catch { return false; }
-}
 
 const SPECS = {
   target:            { min: 1,    max: 5000, dflt: 100,    label: '🎯 Target (fresh sessions)' },
@@ -43,13 +30,8 @@ const SPECS = {
   //   swiggy_pro = Swiggy Pro Web flow (storelex.store/swiggy_web API: check_mobile (registered = skip) -> send_otp -> verify_otp -> export)
   accountEngine:     { dflt: 'direct', label: '🌍 Account engine (Chromium / Swiggy World / Toing Pro Web / Zepto Pro Web / Swiggy Pro Web / Blinkit Pro Web)',
                        enum: ['direct', 'worldbot', 'toing_pro', 'zepto_pro', 'swiggy_pro', 'blinkit_pro'] },
-  telegramOtpMode:   { bool: true, dflt: false, label: '📨 Telegram Hermes mode (number + OTP Telegram bot se)' },
-  telegramOtpTimeoutMs: { min: 5000, max: 180000, dflt: 20000, label: 'Hermes OTP Refresh budget (ms)' },
-  telegramOtpRefreshMs: { min: 1000, max: 15000, dflt: 2500, label: 'Hermes Refresh interval (ms)' },
-  // Kaunsa OTP bot — 'hermes' (@HermeshuOTPROBOT), 'hathi' (@Hathi_otp_bot),
-  // 'chauhan' (@HardXotp_Bot) ya 'custom_<hex>' (owner ka Train Custom Bot).
-  otpBotProfile:     { dflt: 'hermes', label: '📨 OTP bot (hermes = @HermeshuOTPROBOT, hathi = @Hathi_otp_bot, chauhan = @HardXotp_Bot, custom_* = aapka trained bot)',
-                       enum: ['hermes', 'hathi', 'chauhan'], allowKnownCustom: true },
+  // Number + OTP hamesha Firebase pool se — OTP bot system hata diya gaya,
+  // isliye Telegram/OTP-bot wale knobs yahan se hata diye gaye hain.
   toingAccessKey:    { string: true, dflt: 'TNG-6BMI-SHBL-OOLY', label: '🔑 Toing Pro Access Key' },
   toingBaseUrl:      { string: true, dflt: 'https://storelex.store/toing_web', label: '🌐 Toing Pro Base URL' },
   // 🛒 Zepto Pro (storelex.store/zzbot) — owner ka rule: key HAMESHA yehi
@@ -83,9 +65,6 @@ const ENV_MAP = {
   allowOffline: 'PREMIUM_ALLOW_OFFLINE_DEVICES',
   autoContinue: 'PREMIUM_NEVER_STOP',
   accountEngine: 'PREMIUM_ACCOUNT_ENGINE',
-  telegramOtpMode: 'PREMIUM_TELEGRAM_OTP_MODE',
-  telegramOtpTimeoutMs: 'TELEGRAM_OTP_TIMEOUT_MS',
-  telegramOtpRefreshMs: 'TELEGRAM_OTP_REFRESH_MS',
   toingAccessKey: 'TOING_ACCESS_KEY',
   zeptoAccessKey: 'ZEPTO_ACCESS_KEY',
   zeptoBaseUrl: 'ZEPTO_PRO_BASE_URL',
@@ -117,10 +96,8 @@ export function getSetting(key) {
   if (spec.enum) {
     const local = String(s[key] || '').trim().toLowerCase();
     if (spec.enum.includes(local)) return local;
-    if (spec.allowKnownCustom && isKnownOtpBotId(local)) return local;
     const envVal = String(process.env[ENV_MAP[key]] || '').trim().toLowerCase();
     if (spec.enum.includes(envVal)) return envVal;
-    if (spec.allowKnownCustom && isKnownOtpBotId(envVal)) return envVal;
     return spec.dflt;
   }
   if (spec.string) {
@@ -151,8 +128,8 @@ export function setSetting(key, value) {
     s[key] = v;
   } else if (spec.enum) {
     const v = String(value || '').trim().toLowerCase();
-    const allowed = spec.enum.includes(v) || (spec.allowKnownCustom && isKnownOtpBotId(v));
-    if (!allowed) return { ok: false, error: `${spec.label}: ${spec.enum.join(' / ')} me se chuno (ya custom trained bot).` };
+    const allowed = spec.enum.includes(v);
+    if (!allowed) return { ok: false, error: `${spec.label}: ${spec.enum.join(' / ')} me se chuno.` };
     s[key] = v;
   } else {
     const n = Number(value);
@@ -193,18 +170,13 @@ export function settingsSpecs() {
 
 export function fmtSetting(key) {
   const v = getSetting(key);
-  if (key === 'allowOffline' || key === 'telegramOtpMode' || key === 'autoContinue') return v ? 'ON' : 'OFF';
-  if (key === 'otpBotProfile') {
-    const fallback = { hermes: 'Hermes', hathi: 'Hathi', chauhan: 'HardXotp' }[v];
-    if (fallback) return fallback;
-    try { return getOtpBotProfile(v)?.label || 'Hermes'; } catch { return 'Hermes'; }
-  }
+  if (key === 'allowOffline' || key === 'autoContinue') return v ? 'ON' : 'OFF';
   if (key === 'accountEngine') {
     if (v === 'toing_pro') return 'Toing Pro Web';
     if (v === 'zepto_pro') return 'Zepto Pro Web';
     if (v === 'swiggy_pro') return 'Swiggy Pro Web';
     if (v === 'blinkit_pro') return 'Blinkit Pro Web';
-    return v === 'worldbot' ? 'OTP bot + Swiggy World' : 'OTP bot + Chromium';
+    return v === 'worldbot' ? 'Firebase + Swiggy World' : 'Firebase + Chromium';
   }
   if (key === 'zeptoAccessKey' || key === 'swiggyWebAccessKey' || key === 'blinkitAccessKey') {
     const raw = String(v || '').trim();
@@ -217,7 +189,7 @@ export function fmtSetting(key) {
     if (raw.toLowerCase() === 'off') return 'OFF';
     return `${raw.slice(0, 8)}…${raw.slice(-4)}`; // key kabhi poori mat dikhao
   }
-  if (key === 'gapMs' || key === 'backoffMs' || key === 'otpWaitMs' || key === 'otpTimeoutMs' || key === 'telegramOtpTimeoutMs' || key === 'telegramOtpRefreshMs') {
+  if (key === 'gapMs' || key === 'backoffMs' || key === 'otpWaitMs' || key === 'otpTimeoutMs') {
     return v >= 60000 ? `${Math.round(v / 60000)} min` : `${Math.round(v / 1000)}s`;
   }
   return String(v);

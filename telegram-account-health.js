@@ -2,7 +2,7 @@
 // telegram-account-health.js — Telegram ke asli error ko saaf wajah me badlo
 // ============================================================================
 // Pehle har MTProto error ek hi generic line ban jata tha
-// ("Hermes connection error"), isliye pata hi nahi chalta tha ki:
+// ("Telegram connection error"), isliye pata hi nahi chalta tha ki:
 //   • account bot ko message bhej hi nahi sakta (PEER_FLOOD)
 //   • rate-limit chal raha hai aur kitni der (FLOOD_WAIT_X)
 //   • session mar gaya (AUTH_KEY_*, SESSION_REVOKED)
@@ -109,8 +109,8 @@ export function classifyTelegramError(error) {
       kind: 'blocked',
       fatal: true,
       cooldownMs: 24 * 60 * 60_000,
-      label: `${code} — OTP bot ne is account se likhna band kar diya`,
-      hint: 'Us OTP bot ne is account ko restrict/block kiya hai. Doosra spare account use karo (ya doosra OTP bot profile chuno).',
+      label: `${code} — is account se us chat me likhna band kar diya`,
+      hint: 'Us bot ne is account ko restrict/block kiya hai. Doosra spare account use karo.',
     };
   }
   if (code === 'SESSION_INVALID') {
@@ -139,7 +139,7 @@ export function classifyTelegramError(error) {
       kind: 'unknown',
       fatal: false,
       cooldownMs: 0,
-      label: `${code} — OTP bot ka button/screen badal gaya`,
+      label: `${code} — bot ka button/screen badal gaya`,
       hint: 'Screen ka purana message ya button expire ho gaya. Agli claim par naya screen padha jayega; bar-bar aaye to /diag ke Last buttons bhejo.',
     };
   }

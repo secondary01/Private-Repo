@@ -12,9 +12,9 @@
 
 **Ek START dabao — phone chhod ke aa jao.** Bot khud:
 
-0. **START dabao → do saaf options**: 🧩 **OTP BOT + CHROMIUM** (number + OTP aapke OTP bot — Hermes/Hathi — se, Swiggy ka kaam is bot ke apne bridge/Chromium se) aur 🌍 **OTP BOT + SWIGGY WORLD** (number + OTP OTP bot se, Swiggy ka kaam `@SwiggyByworldBot` ke buttons se). **Swiggy World na chale to 🧩 OTP BOT + CHROMIUM chuno — number/OTP wahi rehta hai, kaam Chromium se ho jata hai.** Neeche purane buttons bhi hain: 🐘 **HATHI WALA BOT**, 🌍 **SWIGGY BY WORLD** (Firebase numbers), `⚙️ Advanced` (Firebase only / HardXotp) aur 🗑 **Delete All Firebase**.
-1. Selected source se number uthata hai — Hermes/Hathi me **NEW NUMBER (warna FIND NUMBER)**, HardXotp me **NEW NUMBER (warna GET NUMBERS)**, Firebase me pool (`clients/`, online devices pehle)
-2. Swiggy par OTP bhejta hai → bot ke card par **REFRESH** (Hermes/Hathi) / **VIEW MESSAGES** (HardXotp) ya Firebase **OTP inbox** (`messages/`) se code padh kar paste karta hai. OTP **20s** (configurable) me na aaye to wahi number chhod kar agla number.
+0. **START dabao → do saaf options**: 🧩 **OTP BOT + CHROMIUM** (number + OTP Firebase se, Swiggy ka kaam is bot ke apne bridge/Chromium se) aur 🌍 **OTP BOT + SWIGGY WORLD** (number + OTP Firebase se, Swiggy ka kaam `@SwiggyByworldBot` ke buttons se). **Swiggy World na chale to 🧩 OTP BOT + CHROMIUM chuno — number/OTP wahi rehta hai, kaam Chromium se ho jata hai.** Neeche bhi hain: 🌍 **SWIGGY BY WORLD** (Firebase numbers) aur 🗑 **Delete All Firebase**.
+1. Selected source se number uthata hai — Firebase pool se (`clients/`, online devices pehle)
+2. Swiggy par OTP bhejta hai → Firebase **OTP inbox** (`messages/`) se code padh kar paste karta hai. OTP **20s** (configurable) me na aaye to wahi number chhod kar agla number.
 3. Har number ko FRESH banata hai:
    - 🆕 **Naya number** → register + session JSON save
    - ♻️ **Purana number** → login → **Delete Account** flow → delete success par purge → **usi number se fresh registration**
@@ -50,8 +50,8 @@ hai.
 > input dena hai (button, number, naam, JSON), us step par chhota timeout nahi —
 > bot apna output dega, tabhi agla input jayega (`SWIGGY_WORLD_STEP_TIMEOUT_MS`
 > default 5 min, start 2 min, OTP ke baad 5 min). **Sirf OTP aur queue ka 20s
-> rule** hai: OTP Sent 20s, queue 20s — OTP **source** (Hermes/Firebase) me code
-> aane ka wait isse alag hai, wahan OTP bot app refresh hota rehta hai.
+> rule** hai: OTP Sent 20s, queue 20s — OTP **source** (Firebase) me code
+> aane ka wait isse alag hai, wahan Firebase stream se OTP turant milta hai.
 >
 > ✍️ **OTP hamesha TYPE hota hai:** World Bot ke screens aksar `(no text)` aate
 > hain. Pehle hum screen padh kar "number prompt aaya hi nahi" maan lete the aur
@@ -64,7 +64,7 @@ hai.
 > deta hai. Ab jab tak login **khula** hai (`SWIGGY_WORLD_LOGIN_GUARD_MS`, default
 > 5 min) `/start`/`Cancel` band rehte hain: pehle bot ka late jawab dekha jata
 > hai (naam → naam + JSON, JSON → seedha save). 20s ka rule sirf OTP **source**
-> (Hermes/Firebase) ka hai — OTP type karne ke baad alag budget
+> (Firebase) ka hai — OTP type karne ke baad alag budget
 > (`SWIGGY_WORLD_OTP_VERIFY_WAIT_MS`, default 90s) chalta hai.
 >
 > 🆕 **“New Account Detected” ko pehchanne wala fix (2026-11-09, round 2):** bot
@@ -117,7 +117,7 @@ gaya" nahi maana jata:
 Kuch cheezein jo spec me galat likhi hoti hain, code me sahi hain:
 
 * **Number kahan se aata hai** — user se poochha nahi jata. Number (aur OTP)
-  owner ke **OTP bot** (Hermes / Hathi / HardXotp / Firebase) se aata hai; Shop
+  owner ke **Firebase pool** se aata hai; Shop
   Bot sirf World Bot par number/OTP/naam type karta hai.
 * **File kahan jaati hai** — pehle se tay hai: wahi worker/Shop Bot chat
   (`sendSession`). Koi naya destination configure nahi karna.
@@ -137,23 +137,23 @@ na mile/chale to login ke JSON se file banti hai (number nahi jalta).
 `SWIGGY_WORLD_EXPORT_JSON=0` se export step band, `SWIGGY_WORLD_EXPORT_TIMEOUT_MS`
 se uska budget (default 90s) — dono optional.
 
-### 🔗 Gold Drop bot (@rajafuckbot) ko OTP bot se jodna
+### 🔗 Gold Drop bot (@rajafuckbot) ko Firebase se jodna
 
 Gold Drop bot `@rajafuckbot` (GOLD DROP AUTOMATION) ke **MANUAL CLAIM (3x
-FLOW)** — **pura auto**, Swiggy waisa: number OTP bot se khud aata hai,
+FLOW)** — **pura auto**, Swiggy waisa: number Firebase se khud aata hai,
 `@rajafuckbot` pe khud bhej jata hai, claim 1→2→3 aur OTP sab khud chalte
 hain. Kisi bhi number/OTP copy-paste nahi karna:
 
 | Step | Bot (@rajafuckbot) | Code |
 |---|---|---|
 | Menu | `/start` → **MANUAL CLAIM (3x)** | `goldDropBridgeButtonRole` / `triggerGoldDropButton` |
-| Number | **OTP bot se auto-fetch** (NEW NUMBER → number card) | `getNextTelegramNumber` |
-| Claim 1 | `STARTING CLAIM 1 OF 3` → `OTP SENT SUCCESSFULLY! [1/3]` → OTP → `CLAIM #1 COMPLETED!` | OTP bot se `waitForTelegramOtpCode` |
+| Number | **Firebase se auto-fetch** (panel se number) | `Firebase pool` |
+| Claim 1 | `STARTING CLAIM 1 OF 3` → `OTP SENT SUCCESSFULLY! [1/3]` → OTP → `CLAIM #1 COMPLETED!` | Firebase stream se OTP |
 | Claim 2/3 | `INITIATING CLAIM #n/3` → `OTP SENT FOR CLAIM #n/3!` → OTP → `CLAIM #n COMPLETED!` | wahi, har round ka own watermark |
 | Summary | `MANUAL CLAIMS SUMMARY` — `CLAIMS COMPLETED: 3/3`, `REWARDS WON: n`, `PRIZES: {...}` | `parseGoldDropSummary` |
 
 **Use karna:** Gold Drop offer card se **🔗 @rajafuckbot 3x claim (auto)**
-dabao → OTP bot chuno (Hermes/Hathi/HardXotp) → target chuno (kitne numbers
+dabao → target chuno (kitne numbers
 process karni hain: 1/5/10/25 ya custom). Har number ke liye claim 1→2→3
 auto chale, ek number khatam ho to agla number turant. Live card par
 **⏹ STOP** dikhta hai — current safe step ke baad rukta hai. Result card
@@ -164,25 +164,25 @@ par totals dikhte hain: numbers processed, claims completed, rewards won.
   liya hua, purana OTP kabhi dobara nahi jata.
 - OTP na aaye to current claim **CANCEL CLAIM / FINISH** se terminate ho
   jata hai, number dobara nahi jalta.
-- Sirf 6-digit code hi bheja jata hai; OTP bot chat se Swiggy wale OTP
+- Sirf 6-digit code hi bheja jata hai; Firebase inbox se Swiggy wale OTP
   chhod kar gold drop ka code chuna jata hai.
 
 Config (optional env): `GOLD_DROP_BRIDGE_BOT_USERNAME` (default `rajafuckbot`),
 `GOLD_DROP_BRIDGE_MAX_CLAIMS` (3), `GOLD_DROP_BRIDGE_OTP_INBOX_TIMEOUT_MS`
 (90s), `GOLD_DROP_BRIDGE_STEP_TIMEOUT_MS`, `GOLD_DROP_BRIDGE_TRIGGER`.
 
-### 🤖 Gold Drop AI bot (@GoldDropAi — "It's ✌️ Life") ko OTP bot se jodna
+### 🤖 Gold Drop AI bot (@GoldDropAi — "It's ✌️ Life") ko Firebase se jodna
 
 Gold Drop bot `@GoldDropAi` ke **CLAIM REWARD flow** — **pura auto**, Swiggy
-waisa: number OTP bot se khud aata hai, `@GoldDropAi` pe khud bhej jata hai,
+waisa: number Firebase se khud aata hai, `@GoldDropAi` pe khud bhej jata hai,
 OTP khud type ho jata hai. Ek number = ek claim, ek claim khatam ho to agla
 number turant:
 
 | Step | Bot (@GoldDropAi) | Code |
 |---|---|---|
 | Menu | `/start` → ⚡️ ɴᴀᴠ ʙᴏᴛ ⚡️ + **CLAIM REWARD** button | `goldDropAiButtonRole` / `triggerGoldDropButton` |
-| Number | **OTP bot se auto-fetch** → 📱 ENTER MOBILE NUMBER | `getNextTelegramNumber` |
-| OTP | `🛡️ OTP DISPATCHED · STATUS: ENTER 6-DIGIT OTP` (+ **CANCEL**) | OTP bot se `waitForTelegramOtpCode` |
+| Number | **Firebase se auto-fetch** → 📱 ENTER MOBILE NUMBER | `Firebase pool` |
+| OTP | `🛡️ OTP DISPATCHED · STATUS: ENTER 6-DIGIT OTP` (+ **CANCEL**) | Firebase stream se OTP |
 | Result | 📱 `REWARD: BETTER LUCK NEXT TIME` · `POINTS: 5 LEFT (1 USED)` → ✅ READY FOR NEXT CLAIM | `parseGoldDropAiReward` / `parseGoldDropAiPoints` |
 
 **Terminal screens** (screenshots ke hisaab se):
@@ -193,7 +193,7 @@ number turant:
   hota hai (fresh OTP); doosri baar bhi invalid to number chhod diya jata hai.
 
 **Use karna:** Gold Drop offer card se **🤖 @GoldDropAi claim (auto)** dabao
-→ OTP bot chuno (Hermes/Hathi/HardXotp) → target chuno (1/5/10/25 ya custom)
+→ target chuno (1/5/10/25 ya custom)
 → **success cap chuno** (nahi rukhna / 100 / 500 / 1000 / **5000** / custom).
 Har number ke liye claim khud chale, ek number khatam ho to agla number.
 **Success cap** par — successful claims itne ho jaye to batch khud ruke gi
@@ -214,102 +214,19 @@ Config (optional env): `GOLDDROPAI_BOT_USERNAME` (default `GoldDropAi`),
 no cap — successful claims ka cap), `GOLDDROPAI_OTP_INBOX_TIMEOUT_MS`
 (90s), `GOLDDROPAI_STEP_TIMEOUT_MS`, `GOLDDROPAI_TRIGGER`.
 
-### 🐘 Hathi + 🔐 HardXotp — OTP bots
+### 🔥 Numbers + OTP — Firebase only
 
-Teeno OTP bots ek hi spare Telegram account (usi MTProto session) se chalte hain,
-sirf buttons/labels badalte hain:
+Numbers aur OTP ab **sirf Firebase panels** se aate hain (SSE stream).
+Koi Telegram OTP bot nahi — purana OTP-bot system hata diya gaya hai.
 
-| | Hermes (`@HermeshuOTPROBOT`) | Hathi (`@Hathi_otp_bot`) | HardXotp (`@HardXotp_Bot`) |
-|---|---|---|---|
-| Naya number | `NEW NUMBER` → warna `FIND NUMBER` | **Hermes jaisa hi** | `NEW NUMBER` → warna `GET NUMBERS` |
-| Number card | `NUMBER: 98…` | **Hermes jaisa hi** | `ASSIGNED NUMBER: 98…` |
-| OTP check | `REFRESH` | **REFRESH** | `VIEW MESSAGES` |
-| Skip | `NEW NUMBER` | `NEW NUMBER` | `NEW NUMBER` |
-
-Owner ka rule teeno par same hai: **OTP bhejo → 20s wait → OTP aaya to process,
+Owner ka rule same hai: **OTP bhejo → 20s wait → OTP aaya to process,
 nahi aaya to wahi number chhod do (one-shot) — naya number lo.**
 
-Naya bot add karna ho to `otp-bot-profiles.js` me ek entry daal do — START
-picker, Settings list, live card aur pipeline text sab khud update ho jate hain.
-**Ya bina code chhue:** Settings → **🎓 Train Custom Bot** (niche dekho) — koi
-bhi bot UI se add + train karo.
 
-## 🎓 Custom Bot Training — apna koi bhi bot add aur train karo
+## 🎓 Custom Bot Training — hata diya gaya
 
-Settings → **🎓 Train Custom Bot**. Koi bhi OTP/SMS bot (naya/purana — jo bhi
-Telegram par maujood ho aur spare Telegram account se message/click-able ho)
-apne hisaab se train karo, bilkul Hermes/Hathi/HardXotp ki tarah — bas har
-cheez ka **BUTTON** hai, code chhedna nahi padta. Backend: `custom-bots.js`
-(steps save, pure) + `custom-bot-runner.js` (steps chalata hai).
-
-### Add karna (2 message)
-
-1. **➕ Naya bot add karo** → bot ka `username` bhejo (@ ke bina, jaise `MyOtpBot123`).
-2. **Naam** bhejo (blank/`-` = @username) → bot turant Train Bots / OTP bot
-   picker / START Advanced list me aa jata hai.
-
-### Do training flows — 📋 Claim aur 🔄 Refresh
-
-- 📋 **Claim** = number kaise lena hai (`/start` → `NEW NUMBER` click → …).
-- 🔄 **Refresh** = OTP kaise check karna hai (`REFRESH` / `VIEW MESSAGES` …).
-- Batch kaam karega sirf: claim → number, refresh → OTP check. Baaki sab tumhare
-  rules se.
-
-### Har cheez ka button — step types
-
-| Button | Kaam |
-|---|---|
-| ✉️ **Message bhejo** | Bot ko text (`/start`, `FIND NUMBER`…) |
-| 🖱 **Button dabao** | Newest message ke button ka text (click; na mile/click na chale to wahi text type — **click-then-type**, world-bot jaisa) |
-| ⏳ **Wait karo** | 100–30000 ms intezaar |
-| 🤖 **Doosre bot par jao** | Isi ke baad waale steps us bot se honge ("agar ye response mile to is bot par") |
-| 📱 **Number card pehchano** | Number card parse (claim yahin poori) |
-| 🔢 **OTP pehchano** | 6-digit OTP parse (test/log ke liye) |
-
-**Har step par OPTIONAL condition** — "jab LATEST response me ye text ho TABHI
-step chale" (blank = hamesha). Wajah: owner ka exact sawaal — "agar ye response
-mile to ye karo". `re:` prefix se regex bhi chalti hai. Step par ye buttons bhi:
-**Condition ⚙️ · fail par STOP/AAGE 🛑 · type-fallback ON/OFF 🔁 · text badlo ✏️ ·
-order ⬆️⬇️ · delete 🗑**.
-
-**Safety rule (Hermes jaisa):** click sirf **newest message ke buttons** par —
-purane screens ke buttons kabhi click nahi (stale number burn + claim-stuck se
-bachaav). Text match small-caps/emoji-insensitive (`𝗢𝗧𝗣 𝗦𝗲𝗻𝘁` = `otp sent`).
-
-### Ab tak coding kia hua training — ek button me copy karo
-
-Routing/claim/refresh ka jo kuch pehle se coded hai woh template ban gaya hai:
-
-- 📋 **Hermes/Hathi template** — claim: `NEW NUMBER` → `FIND NUMBER` → card; refresh: `REFRESH` (click ya `Refresh` type)
-- 🔐 **HardXotp template** — claim: `NEW NUMBER` → `GET NUMBERS` → card; refresh: `VIEW MESSAGES` (click ya `View Messages` type)
-
-Pehle template lagao, phir apne hisaab se edit — ek-ek step change karo.
-
-### 🧪 Test (live) aur ▶️ Batch banao
-
-- **🧪 Test claim / 🧪 Test refresh** — spare account se REAL bot ko training
-  ke mutabik message/click bhejo; har step ka result (✅/⏭️/❌ + detail) aur
-  mila hua card/OTP chat me dikhta hai. (Test real actions bhejta hai — claim
-  test naya number nikaal sakta hai.)
-- **▶️ Batch ka OTP bot banao** — ek tap: `otpBotProfile = aapka trained bot`
-  (telegram mode ON). START dabao — batch training ke mutabik chalega.
-  Claim/Refresh dono pipeline me kaam karte hain. Delete karne par Hermes wapas.
-- Training khali ho to force-use pehle roka jata hai (saaf warning).
-
-### Example — "agar OTP Sent aaye to …"
-
-```
-1. ADD: @MyOtpBot123 → naam "Mera FastBot"
-2. 📋 Claim → ➕ Step → "🖱 Button dabao" → "NEW NUMBER"
-     → condition: - (blank = hamesha)
-3. ➕ Step → "🖱 Button dabao" → "FIND NUMBER"   (NEW na ho to)
-4. ➕ Step → "📱 Number card pehchano"
-5. 🔄 Refresh → 📋 Hermes refresh template
-6. 🧪 Test claim — card aaya? ✅
-7. ▶️ Batch ka OTP bot banao → START
-```
-
-> Batch chal rahe ho to testing/use nahi — pehle STOP karo (spare account busy).
+OTP-bot training system hata diya gaya hai — numbers aur OTP ab sirf
+Firebase panels se aate hain. Koi bot add/train karne ka option nahi raha.
 
 
 ## Zaroori cheezein (warna bot "work nahi karega")
@@ -352,74 +269,39 @@ npm start           # = node fresh-bot.js
 Telegram me bot kholo → `/start` → **▶️ START BATCH** → phone chhod do.
 Wapas aa kar **📊 STATUS** dabao, ya khatam hone par summary khud aa jayega.
 
-## 📨 Telegram Hermes mode (Add Telegram Account)
+## 🔥 Numbers + OTP — Firebase only
 
-Owner ka selected source ab **Telegram-only @HermeshuOTPROBOT** hai. Setup
-bot ke andar hi hota hai:
+Numbers aur OTP ab **sirf Firebase panels** se aate hain (SSE stream) —
+koi Telegram OTP bot, koi spare Telegram account nahi. Firebase sources
+**🔥 FB Panel → ➕ Add Firebase (Bulk)** se add hote hain, ya
+`FIREBASE_DB_URLS` env se. Bot **🚀 START FIREBASE** (ya `/enginestart`)
+se engine chalata hai.
 
-1. Bot ki **private chat** me **⚙️ Settings → 👤 Add Telegram Account**
-   dabao.
-2. Telegram API ID/hash source code me bundled nahi hain. Agar aapke private
-   setup me pehle se saved nahi hain, bot `my.telegram.org → API development
-   tools` wali aapki API app ki details ek-ek karke maangega. Naya ID/hash
-   set karne ke liye **⚙️ Settings → 🔑 Telegram API ID / Hash → Reset / Replace**
-   dabao, phir **Add / Login Telegram Account** se dobara login karo.
-3. Phir **spare Telegram account** ka phone number (koi default number
-   pre-filled nahi), Telegram login code, aur 2FA ON ho to password lagega.
-   Sensitive input messages ko bot milte hi delete karne ki koshish hoti hai;
-   session ya API hash chat me dobara display nahi hote.
-4. Login success par Hermes mode ON hota hai aur bot @HermeshuOTPROBOT ka
-   connection test karta hai. Manual test ke liye **⚙️ Settings → 🧪 Test Hermes**
-   hai; account hatana ho to **🗑 Remove Telegram** (confirmation ke baad
-   session clear hoti hai). API credentials alag se remove/replace kiye jaate
-   hain aur local file `data/telegram-api.json` me mode `0600` ke saath rehte
-   hain. Agar `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` hosting environment ya
-   `.env` me bhi set hon, reset ke baad wahan se bhi remove karna hoga.
-
-Batch is mode me ye simple one-shot flow karta hai: pehle lane ki
-proxy/direct route aur WAF token ready → Hermes ki **sabse latest
-button-screen** par **NEW NUMBER ho to NEW NUMBER, warna FIND NUMBER**
-(purani Hermes screens ke stale buttons kabhi click nahi hote) → click ke
-baad **sirf sabse last me aayi number-card** par Swiggy OTP. Click se pehli
-wali card baseline me chhoot bhi jaye to woh fresh nahi mani jayegi; latest
-card excluded ho to usse purani card fallback me try nahi hogi — bot usi
-latest card par NEW karega ya naye jawab ka wait karega. Phir **REFRESH**
-karte hue default **20 second**
-wait (⚙️ Settings me 20/30/45/60/90s presets; env
-`TELEGRAM_OTP_TIMEOUT_MS`) → OTP mile to ek hi verification round me
+Batch ka one-shot flow: pehle lane ki proxy/direct route aur WAF token
+ready → Firebase panel se fresh number → usi panel ke device inbox se
+Swiggy OTP (stream se turant) → ek hi verification round me
 verify/register/delete/fresh process. OTP send, miss, verify ya delete-OTP
 me se koi bhi failure **ek baar** aate hi woh number isi run ke liye
-consumed ho jata hai: dusra code/verify, deferred queue, Hermes current
-preserve ya same-number reclaim bilkul nahi; route recovery sirf agle
-**NEW NUMBER** ke liye hoti hai. Owner ko number bekaar lage to live card
-par **⏭ SKIP NUMBER** dabate hi sirf woh number khatam hota hai aur batch
-bina bekaar gap naye number par jati hai. Hermes me fail/skip ke baad
-configured 6s+ ki neend bhi nahi lagti (fresh success par max 1s). Refresh
-gap default **2.5s** hai (Settings ya `TELEGRAM_OTP_REFRESH_MS`).
-Hermes startup par free-proxy probing background me chalti rehti hai,
-lekin pehla claim uske liye zyada se zyada **12s** rukega; live card par
-asal clicked **NEW/FIND** button ya latest-screen ki exact rukawat dikhegi.
+consumed ho jata hai: dusra code/verify, deferred queue ya same-number
+reclaim bilkul nahi; recovery sirf agle fresh number ke liye hoti hai.
+Owner ko number bekaar lage to live card par **⏭ SKIP NUMBER** dabate hi
+sirf woh number khatam hota hai aur batch bina bekaar gap naye number par
+jati hai. Fail/skip ke baad configured 6s+ ki neend bhi nahi lagti (fresh
+success par max 1s). OTP wait default **20 second** (⚙️ Settings me
+20/30/45/60/90s presets; env `FIREBASE_OTP_TIMEOUT_MS`).
 
-Bot ke andar **Hermes mode ON** ho to wahi is run ka locked source hai —
-Render par purana `NUMBER_SOURCE=firebase` reh jaye tab bhi Hermes batch
-Firebase numbers, pool, device scan ya Firebase OTP try nahi karega. Live card
-par `HERMES ONLY` / `HARDXOTP ONLY` + `Firebase OFF` saaf dikhta hai. Ek spare account ki ek hi
-Hermeshu chat serialized state hoti hai, isliye Telegram mode safety ke liye
-**1 lane** par rehta hai; Firebase mode ki 10-lane behavior unchanged hai.
+Firebase source health: pool load karta hai par OTP nahi deta → source
+auto-demote/quarantine; sirf OTP-proven DBs pehle try hote hain. Live card
+par `FIREBASE ONLY` saaf dikhta hai. Firebase mode 10 parallel lanes par
+chalta hai.
 
-Hermes/MTProto claim, worker exception, Swiggy rate-limit, WAF/security aur
-proxy-rotation ki temporary rukawatein ab recovery checkpoint hain: counters
-reset, chhota backoff/route change, phir kaam jaari. Batch aam taur par sirf
-target, max-time, manual STOP, ya asal terminal setup/auth masle par rukega;
-final compact card me stop ki wajah aur short last error rahega.
+Swiggy rate-limit, WAF/security aur proxy-rotation ki temporary rukawatein
+ab recovery checkpoint hain: counters reset, chhota backoff/route change,
+phir kaam jaari. Batch aam taur par sirf target, max-time, manual STOP, ya
+asal terminal setup/auth masle par rukega; final compact card me stop ki
+wajah aur short last error rahega.
 
-Session/API files `data/telegram.session` aur `data/telegram-api.json`
-me `0600` permissions se rehti hain aur gitignore me hain. Render free disk
-restart/redeploy par mit sakti hai — durable setup ke liye local
-`npm run telegram:login` ke baad session ko Render Secret env
-`TELEGRAM_SESSION` me rakhna behtar hai. Session = full spare-account
-access; use GitHub/chat/screenshot me kabhi mat bhejo, aur main account
-login mat karo.
+### Fresh signup — email + address
 
 Fresh signup ka email ab number ke **first 5 digits +
 `Rahul@gmail.com`** hota hai (misal: `9876543210` →
@@ -650,11 +532,8 @@ restart par chala jayega. Upar doctor exact env batata hai.
   me peeche aata hai). Isliye 400+ DBs ke pool me har run pehle **zinda**
   DBs try karta hai, dead URLs par 10-10 second nahi jalte — live card par
   `⚡ IDs/min · ETA` bhi isi liye dikhta hai.
-- **🤖 OTP bot** — Hermes / Hathi / HardXotp / **aapke trained custom bots** (sab same spare session; START par
+- **🔥 Firebase numbers + OTP** — Firebase panels se number + OTP (SSE stream; START par
   bhi chuna ja sakta hai aur choice save rehti hai)
-- **🎓 Train Custom Bot** — koi bhi bot add karke UI se poori training banao
-  (claim/refresh steps, conditions, templates, live test) — detail: neeche
-  **Custom Bot Training** section
 - **🗑 Delete All Firebase** — poori list ek tap me saaf; delete yaad rehti hai
   (restart/redeploy par seeding wapas nahi laati) aur Firebase tab tak OFF
   rehta hai jab tak naya DB add na karo
@@ -871,16 +750,13 @@ chalta rehta hai; temporary error par number failed nahi gina jata.
 | File | Kaam |
 |---|---|
 | `fresh-bot.js` | Bot UI — START/STOP/STATUS/**SETTINGS** (entry point) |
-| `start-source-presets.js` | START ke source buttons — OTP bot + Chromium / OTP bot + Swiggy World (+ Hathi / Firebase, legacy alias) |
+| `start-source-presets.js` | START ke source buttons — OTP bot + Chromium / OTP bot + Swiggy World (Firebase, legacy alias) |
 | `shop-bot-stock.js` | Fresh JSON → `@its_shop_bot` stock queue (10-10 files, zip nahi) |
 | `autopilot-engine.js` | **Parallel batch lanes** — distinct IPs/devices, target/time, lane-local rotate/defer, live-card |
 | `number-pipeline.js` | EK number ka poora lifecycle (saare scenarios) |
 | `firebase-numbers.js` | Firebase reader — pool + OTP inbox + **dynamic source override** |
 | `firebase-sources.js` | **Multiple Firebase sources** — bulk add (1000)/verify/health; sab Delete tak ACTIVE (db-backed + vault) |
 | `firebase-seed-urls.js` | Owner ki ROLEX VIP Firebase list (400+ DBs) — boot par permanently seed hoti hai |
-| `otp-bot-profiles.js` | **OTP bot profiles** — Hermes / Hathi / HardXotp ke buttons, card labels aur UI labels (pure, tested) + custom-bot provider hook |
-| `custom-bots.js` | **🎓 Custom bot training store** — add/CRUD/step validation/Hermes-HardXotp templates/profile bridge (pure, tested) |
-| `custom-bot-runner.js` | **🎓 Training runner** — claim/refresh steps execute karta hai (MTProto); `io` injection se network-free unit tests |
 | `instance-info.js` | **Doosra deployment label** — `INSTANCE_LABEL` se title/diag/health me `· bot2` (default `main` = purana look) |
 | `bot-settings.js` | **Batch knobs** — target/parallel lanes/time/gap (UI se, validated + clamped) |
 | `proxy-pool.js` | **Proxy pool** — lane reservations, IP rotation, per-proxy WAF token + cooldown |
@@ -972,7 +848,7 @@ Next: OTP mila to verify · na mila to NEW NUMBER
 * **Delete ke baad wahi number** — delete hone ke baad **naya number / OTP bot se naya card nahi** liya jata; jo number delete hua wahi `Login → OTP Login → OTP` par dobara jaata hai, aur usi ka JSON file banta hai.
 * **Delete blocked (charges/dues)** — bot bole "this account can't be deleted because user charges are present" to fresh account us number par ban hi nahi sakta. Tab: **🏠 Main Menu → 🔁 Switch Accounts → woh ID → 🚪 Permanently Logged Out**, phir **naya number** (number skip, bot wahi). Card par: `⛔ Delete Blocked (Charges) — Naya Number`. Bot jab OTP/number/naam maang raha ho to **button ka text kabhi nahi bhejta** (warna bot usi ko OTP/number samajh kar `❌ Invalid OTP` / `❌ Invalid Mobile Number` deta tha).
 * **Deadlock-free OTP fetch** — world-bot login jo Telegram lock pakadta hai, usi ke andar OTP fetch (wahi lock maangta hai) re-entrant chalta hai. Isse pehle ye apne hi lock par atka reh jata tha: number aata tha par OTP kabhi fetch/type nahi hota tha.
-* **OTP ke liye REFRESH** — OTP Sent ke baad OTP bot (Hermes/Hathi) me **har second** REFRESH dabta hai (button 12 screens + window se bahar gaya number-card tak dhoondha jata hai; na mile/click na chale to button ka text `Refresh` type hota hai). OTP aate hi copy karke world bot me type hota hai.
+* **OTP stream se turant** — OTP Sent ke baad Firebase stream se OTP ka wait hota hai (number bhejne se pehle liya gaya **watermark** tay karta hai ki code naya hai). OTP aate hi copy karke world bot me type hota hai.
 * **OTP ka "sach me naya hai" test** — number bhejne se **thik pehle** OTP bot ka watermark (aakhri messages + unke edit waqt) yaad rakha jata hai. Iske baad aaya **ya edit hua** code hi is number ka OTP maana jata hai — isliye 2 second me aa gaya OTP bhi miss nahi hota, aur purana code galti se dobara type nahi hota.
 * **OTP scan window chaudi** — OTP bot chat ke aakhri **30 messages** (`SWIGGY_OTP_SCAN_LIMIT`, 12–60) padhe jate hain, aur number card/OTP message **id se seedha** bhi padha jata hai — har second refresh se card window ke bahar chala jaye to bhi OTP mil jata hai. Code `OTP: 123456`, `123 456`, `123456 is your OTP` — teeno shakal me parse hota hai.
 * **Blank / photo reply pehle verify hota hai** — Swiggy bot ka jawab kabhi bina text (photo ya khali message) aata hai. Pehle use seedha "OTP Sent" maan liya jata tha, jabki usi chat me `❌ Could not send OTP … login attempts exceeded` pada hota tha → 20 refresh, code hi nahi → number jal jata tha. Ab 3s ke baad **poora screen dobara padha jata hai**: `Could not send OTP` / `suspended` / `attempts exceeded` mile to wahi jeetta hai, `Login Cancelled` mile to wahi, warna hi OTP Sent.
@@ -985,7 +861,7 @@ Next: OTP mila to verify · na mila to NEW NUMBER
 * **Refresh card kisi aur number ka ho to bhi** — OTP chat me agar sirf purane number ki card padi ho to 2nd attempt se usi card par REFRESH dabta hai (pehle `latest-screen-different-number` keh kar 20-21 attempts bina click chale jaate the aur naye number ka card banta hi nahi tha).
 * **Click ka callback = kaam ho gaya** — button click par bot ka callback aa gaya to wahi text (jaise `OTP Login`) dobara **nahi** likha jata; isi duplicate se bot "login attempts exceeded" deta tha.
 * **Flood wait par jhukna nahi** — `messages.GetHistory` flood wait / khali read par 3 koshish (0.9s, 1.8s backoff) + 0.4s read-cache, warna `Login button nahi mila — screen: none` jaisi jhooti fail aur bot switch hota tha.
-* **OTP hamesha type hota hai** — OTP source se code aate hi bot ko bheja jata hai (sirf tab nahi jab bot saaf-saaf number/naam maang raha ho), aur **ek hi baar**. Code na aaye to card me saaf reason: `OTP source (Hermes/Firebase) me is number ka code hi nahi aaya`.
+* **OTP hamesha type hota hai** — OTP source se code aate hi bot ko bheja jata hai (sirf tab nahi jab bot saaf-saaf number/naam maang raha ho), aur **ek hi baar**. Code na aaye to card me saaf reason: `OTP source (Firebase) me is number ka code hi nahi aaya`.
 * **Do alag budgets** — `20s` sirf "OTP Sent" confirm karne ka; OTP inbox ka intezaar alag (`SWIGGY_WORLD_OTP_INBOX_TIMEOUT_MS`, default 90s). Number 20s me nahi marti.
 * **Bot ke apne errors maane jate hain** — `❌ Could not send OTP … account suspended` ⇒ number dead (skip, bot na badlo); `… login attempts exceeded` ⇒ number 2 ghante cooldown; 20s wait/retry nahi.
 * **Lambi detail collapsible** — `/world` ke last 5 screens `<blockquote expandable>` me: card chhota rehta hai, kholne par poora detail.
@@ -1006,9 +882,9 @@ Helpers `rich-text.js` me hain: `fancy()`, `bracketHeader()`, `headerRule()`, `s
 | `SWIGGY_WORLD_STEP_TIMEOUT_MS` | 300000 | World Bot ke ek step (button/JSON) ka budget — **koi chhota time limit nahi**, bot apna output dega tabhi agla input |
 | `SWIGGY_WORLD_OTP_TIMEOUT_MS` | 20000 | OTP ka intezaar **sirf 20s** — nahi aaya to number skip (bot wahi) |
 | `SWIGGY_WORLD_OTP_SEND_TIMEOUT_MS` | 20000 | Bot "OTP Sent" 20s me confirm na kare → **bot badlo** |
-| `SWIGGY_WORLD_OTP_INBOX_TIMEOUT_MS` | 90000 | OTP **source** (Hermes/Firebase) me code aane ka intezaar — ye number ki life nahi, 20s se alag budget |
-| `SWIGGY_OTP_REFRESH_MS` | 1000 | OTP bot (Hermes/Hathi) me REFRESH kitni der me — OTP Sent ke baad **har second** refresh, OTP aaye to copy karke world bot me |
-| `SWIGGY_OTP_SCAN_LIMIT` | 30 | OTP bot chat ke kitne aakhri messages padhein (12–60). Thoda bada rakhna accha: refresh se purana card bahar chala jata hai, par id se phir bhi padha jata hai |
+| `SWIGGY_WORLD_OTP_INBOX_TIMEOUT_MS` | 90000 | OTP **source** (Firebase) me code aane ka intezaar — ye number ki life nahi, 20s se alag budget |
+| `SWIGGY_OTP_REFRESH_MS` | 1000 | Firebase stream se OTP kitni der me check ho — OTP Sent ke baad stream par wait, OTP aaye to copy karke world bot me |
+| `SWIGGY_OTP_SCAN_LIMIT` | 30 | Firebase inbox se kitne aakhri messages padhein (12–60). Thoda bada rakhna accha: purana card bahar chala jaye to bhi OTP mil jata hai |
 | `SWIGGY_WORLD_QUEUE_WAIT_MS` | 20000 | Bot "queue/wait" bole to bas **20s** (owner rule: OTP/queue = 20s), isse zyada → **bot badlo** |
 | `SWIGGY_WORLD_TRIGGER` | `auto` | Button **click** → screen na badle to **button ka text likh kar bhej** (`type` = click bilkul nahi) |
 | `SWIGGY_WORLD_CLICK_GRACE_MS` | 6000 | Click ke baad screen badalne ka intezaar, phir text trigger (click ka late reply 30s tak dekha jata hai) |

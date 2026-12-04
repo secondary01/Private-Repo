@@ -47,13 +47,8 @@ import {
 import {
   resolveNumberSourceMode,
   getTelegramOtpConfig,
-  getTelegramOtpStatus,
-  getNextTelegramNumber,
-  verifyTelegramOtpConnection,
-  telegramOtpSetupHintLines,
-  setActiveOtpBotProfile,
+  telegramUserClientStatus,
 } from './telegram-otp-source.js';
-import { getOtpBotProfile, normalizeOtpBotProfileId } from './otp-bot-profiles.js';
 import * as wafPool from './waf-pool.js';
 import * as proxyPool from './proxy-pool.js';
 import { esc, section, sub, field, mono, plain, progressBar, statusCard } from './rich-text.js';
@@ -94,30 +89,23 @@ export function parallelWorkerUserId(baseUserId, laneId) {
   return `${String(baseUserId || 'autopilot')}:lane${Number(laneId) || 1}`;
 }
 
-// Number source ka final faisla: explicit start option > env NUMBER_SOURCE
-// > bot setting > configured Telegram > Firebase. Telegram mode me koi
-// Firebase fallback nahi hoga — user ne Telegram only choose kiya hai.
+// Number source ka final faisla: hamesha Firebase pool. Telegram OTP-bot
+// system hata diya gaya hai — number + OTP sirf Firebase se aate hain.
 export function resolveAutopilotNumberSource(opts = {}) {
-  const requested = String(opts.sourceMode || opts.numberSource || '').trim().toLowerCase();
-  if (['telegram', 'hermes', 'hermeshu', 'hermeshu-bot', 'Hermeshu'].includes(requested)) return 'telegram';
-  if (['firebase', 'firebase-pool', 'pool'].includes(requested)) return 'firebase';
   return resolveNumberSourceMode({
     env: opts.env || process.env,
-    telegramSetting: Boolean(opts.telegramSetting ?? opts.telegramOtpMode),
+    telegramSetting: false,
   });
 }
 
-// Ek hi spare Telegram account/Hermes chat me ek waqt me sirf EK current
-// number hota hai. 10 lanes chalana matlab 10 workers ek hi chat par
-// Find/New/Refresh ghumayenge — isliye Telegram mode hamesha 1 lane hai,
-// chahe proxy routes kitne hi kyun na hon.
+// Firebase pool se kai lanes parallel chal sakti hain — har lane apna
+// number + device uthata hai.
 export function effectiveAutopilotLanes({
   sourceMode = 'firebase',
   requested = MAX_AUTOPILOT_LANES,
   proxyEnabled = false,
   enabledProxyCount = 0,
 } = {}) {
-  if (sourceMode === 'telegram') return 1;
   return availableParallelLanes({ requested, proxyEnabled, enabledProxyCount });
 }
 
@@ -133,23 +121,20 @@ export function _isTelegramAutopilotEntry(entry) {
   );
 }
 
+// Spare Telegram account (World Bot / offer claims) ki status line.
+// Number/OTP ka source yahan nahi — woh hamesha Firebase pool hai.
 export function formatTelegramSourceStatus(snapshot = {}) {
-  const bot = String(snapshot.telegramBotUsername || 'HermeshuOTPROBOT').replace(/^@+/, '');
-  if (snapshot.telegramLoginInProgress) return `@${bot} · Add Telegram Account login chal raha hai`;
-  if (snapshot.telegramConnected) {
-    const current = snapshot.telegramCurrentPhone || snapshot.current?.phone || '';
-    return `@${bot} · connected${current ? ` · current ${current}` : ''}`;
-  }
-  if (snapshot.telegramAuthorized) return `@${bot} · account saved (connect pending)`;
-  if (snapshot.telegramConfigured) return `@${bot} · configured (connect pending)`;
+  const me = String(snapshot.telegramMe || '').trim();
+  if (snapshot.telegramLoginInProgress) return `Spare Telegram account · Add Telegram Account login chal raha hai`;
+  if (snapshot.telegramConnected) return `Spare Telegram account · connected${me ? ` · ${me}` : ''}`;
+  if (snapshot.telegramAuthorized) return `Spare Telegram account · account saved (connect pending)`;
+  if (snapshot.telegramConfigured) return `Spare Telegram account · configured (connect pending)`;
   const missing = Array.isArray(snapshot.telegramMissing) ? snapshot.telegramMissing.filter(Boolean) : [];
-  return `@${bot} · setup pending${missing.length ? ` (${missing.join(', ')})` : ''}`;
+  return `Spare Telegram account · setup pending${missing.length ? ` (${missing.join(', ')})` : ''}`;
 }
 
 export function formatNumberSourceStatus(snapshot = {}) {
-  return snapshot.sourceMode === 'telegram'
-    ? formatTelegramSourceStatus(snapshot)
-    : formatFirebaseSourceStatus(snapshot);
+  return formatFirebaseSourceStatus(snapshot);
 }
 
 export function firebaseSourceHost(url) {
@@ -157,15 +142,6 @@ export function firebaseSourceHost(url) {
 }
 
 export function formatPoolStatus(snapshot = {}) {
-  if (snapshot.sourceMode === 'telegram') {
-    const runFinished = Number(snapshot.finishedAt) > 0;
-    if (snapshot.poolLoaded === false && !runFinished) return 'Telegram Hermes connect ho raha hai…';
-    const claimed = Number(snapshot.telegramClaimed) || 0;
-    const current = snapshot.telegramCurrentPhone || snapshot.current?.phone || '';
-    return current
-      ? `Hermes current: ${current} · ${claimed} claimed`
-      : `${claimed} claimed · agla number FIND/NEW NUMBER se aayega`;
-  }
   const runFinished = Number(snapshot.finishedAt) > 0;
   if (snapshot.poolLoaded === false && !runFinished) return 'load ho raha hai…';
   const fresh = Number(snapshot.poolFresh) || 0;
@@ -204,15 +180,6 @@ export function noEvidenceWaitPassLimit({ hasNextSource = false } = {}) {
 }
 
 export function poolExhaustedReasonText(snapshot = {}) {
-  if (snapshot.sourceMode === 'telegram') {
-    const bot = String(snapshot.telegramBotUsername || 'HermeshuOTPROBOT').replace(/^@+/, '');
-    const claimed = Number(snapshot.telegramClaimed) || 0;
-    const rejected = Number(snapshot.telegramRejected) || 0;
-    if (!claimed && !rejected) {
-      return `🕳 @${bot} se is run me koi usable number claim nahi ho paya — FIND NUMBER / NEW NUMBER response ya spare-account connection check karo.`;
-    }
-    return `🕳 Telegram Hermes par usable number nahi bacha — ${claimed} number claim hue${rejected ? `, ${rejected} cooldown/caps par reject hue` : ''}. Agla claim NEW NUMBER se hoga; Firebase fallback OFF hai.`;
-  }
   const tried = Number(snapshot.poolSourcesTried) || 0;
   const total = Number(snapshot.poolSourcesTotal) || 0;
   const sourcePart = total > 0
@@ -290,23 +257,13 @@ const state = {
   deferredQueue: 0,
   consecutiveFails: 0,
   current: null,          // backward-compat: pehli active lane ka { phone, startedAt }
-  sourceMode: 'firebase', // 'firebase' | 'telegram'
-  otpBotProfile: '',      // 'hermes' | 'hathi' | 'chauhan' (telegram mode)
-  otpBotLabel: '',
-  telegramBotUsername: '',
-  telegramOtpTimeoutMs: 20_000,
-  telegramOtpRefreshMs: 2_500,
+  sourceMode: 'firebase',
   telegramConfigured: false,
   telegramConnected: false,
   telegramAuthorized: false,
   telegramLoginInProgress: false,
   telegramMissing: [],
   telegramMe: '',
-  telegramCurrentPhone: '',
-  telegramClaimed: 0,
-  telegramRejected: 0,
-  telegramInfraRetries: 0,
-  telegramClaimRetries: 0,
   workerRecoveries: 0,
   // 🔁 Never-stop bookkeeping (UI + resume card ke liye)
   neverStop: true,
@@ -351,13 +308,6 @@ const state = {
 };
 
 export function getAutopilotSnapshot() {
-  // Hermes claim ke beech engine state aksar purana hota hai (worker ek
-  // await par hota hai). Status ke waqt provider ki taazi screen/click
-  // jaankari lo taaki card par asal NEW/FIND click saaf dikhe.
-  let telegramLive = {};
-  if (state.running && state.sourceMode === 'telegram') {
-    try { telegramLive = getTelegramOtpStatus() || {}; } catch {}
-  }
   return {
     running: state.running,
     stopRequested: state.stopRequested,
@@ -410,28 +360,12 @@ export function getAutopilotSnapshot() {
       : (getBridgeProxy()?.label || ''),
     current: state.current ? { ...state.current } : null,
     sourceMode: state.sourceMode || 'firebase',
-    otpBotProfile: state.otpBotProfile || '',
-    otpBotLabel: state.otpBotLabel || '',
-    telegramBotUsername: state.telegramBotUsername || '',
-    telegramOtpTimeoutMs: state.telegramOtpTimeoutMs || 20_000,
-    telegramOtpRefreshMs: state.telegramOtpRefreshMs || 2_500,
     telegramConfigured: Boolean(state.telegramConfigured),
     telegramConnected: Boolean(state.telegramConnected),
     telegramAuthorized: Boolean(state.telegramAuthorized),
     telegramLoginInProgress: Boolean(state.telegramLoginInProgress),
     telegramMissing: [...(state.telegramMissing || [])],
     telegramMe: state.telegramMe || '',
-    telegramCurrentPhone: state.telegramCurrentPhone || '',
-    telegramClaimed: state.telegramClaimed || 0,
-    telegramRejected: state.telegramRejected || 0,
-    telegramInfraRetries: state.telegramInfraRetries || 0,
-    telegramClaimRetries: state.telegramClaimRetries || 0,
-    telegramScreenButtons: [...(telegramLive.lastScreenButtons || [])],
-    telegramLastClickedButton: telegramLive.lastClickedButton || '',
-    telegramLastClickedRole: telegramLive.lastClickedRole || '',
-    telegramCallbackMessage: telegramLive.lastCallbackMessage || '',
-    telegramClaimPhase: telegramLive.claimPhase || '',
-    telegramLastActionAt: Number(telegramLive.lastActionAt) || 0,
     workerRecoveries: state.workerRecoveries || 0,
     neverStop: Boolean(state.neverStop),
     accountEngine: state.accountEngine || 'direct',
@@ -530,7 +464,7 @@ export function requestAutopilotSkipCurrent(reason = 'manual') {
   if (state.stopRequested) return { ok: false, reason: 'batch-stopping', phone: '' };
   const active = Array.isArray(state.activeNumbers) ? state.activeNumbers.filter(Boolean) : [];
   const current = active[0] || state.current || null;
-  const phone = String(current?.phone || state.telegramCurrentPhone || '').replace(/\D/g, '').slice(-10);
+  const phone = String(current?.phone || '').replace(/\D/g, '').slice(-10);
   if (!phone) return { ok: false, reason: 'no-current-number', phone: '' };
   if (state.skipRequestedPhone === phone) {
     return { ok: true, already: true, reason, phone, laneId: Number(current?.laneId || state.skipRequestedLaneId || 0) };
@@ -588,13 +522,11 @@ export function isOneShotOtpFailureResult(res = {}) {
 }
 
 export function nextNumberGapMs({
-  telegramMode = false,
   outcome = '',
   configuredGapMs = 6_000,
 } = {}) {
   const configured = Math.max(0, Number(configuredGapMs) || 0);
   if (outcome === 'manual_skip') return 0;
-  if (telegramMode) return outcome === 'ok' ? Math.min(configured, 1_000) : 0;
   return configured;
 }
 
@@ -670,7 +602,7 @@ export function rateLimitRecoveryWaitMs(consecutiveStrikes = 1, configuredBackof
 }
 
 // Security challenge ke baad IP ko sirf chhota sa saans do, phir nayi
-// IP/token se retry. Purani 30s→240s ladder ek hi Hermes lane ko 4 minute
+// IP/token se retry. Purani 30s→240s ladder ek hi lane ko 4 minute
 // rok deti thi aur result slow/inconsistent lagta tha.
 export function wafChallengeWaitMs(consecutiveStrikes, poolCooldownMs = 0) {
   const ladder = [5_000, 10_000, FAST_ROUTE_RECOVERY_MS, FAST_ROUTE_RECOVERY_MS];
@@ -690,9 +622,9 @@ export function transientSwiggyRetryWaitMs(consecutiveStrikes) {
 }
 
 // Backward-compatible export, lekin latest owner rule isay supersede kar
-// chuka hai: Hermes number par OTP-send/miss/verify failure ek baar aate
+// chuka hai: number par OTP-send/miss/verify failure ek baar aate
 // hi woh number isi run ke liye khatam. Route recovery ke baad seedha
-// NEW NUMBER hoga — pending same-number retry kabhi nahi.
+// naya number hoga — pending same-number retry kabhi nahi.
 export function telegramInfraRetryDecision(_opts = {}) {
   return false;
 }
@@ -839,22 +771,21 @@ function stageParts(stageText = '') {
 function compactStepInfo(snap = {}, stageText = '') {
   const { title, detail } = stageParts(stageText);
   const text = `${title} ${detail}`.toLowerCase();
-  const telegram = snap.sourceMode === 'telegram';
   const worldBotMode = snap.accountEngine === 'worldbot' || snap.worldBotMode;
-  let step = telegram ? 'NEW' : 'POOL';
-  let now = telegram ? 'New number le raha hoon' : 'Number select ho raha hai';
+  let step = 'POOL';
+  let now = 'Number select ho raha hai';
 
   if (/number skip|manual_skip|current number skip|skip ho raha/.test(text)) {
-    step = telegram ? 'NEW' : 'POOL';
+    step = 'POOL';
     now = 'Current number SKIP ho gaya';
   } else if (/otp fail|failed_otp|failed_verify|one shot otp|one-shot otp/.test(text)) {
-    step = telegram ? 'NEW' : 'POOL';
+    step = 'POOL';
     now = 'OTP fail — ye number khatam';
   } else if (/address/.test(text)) {
     step = 'ADDR';
     now = 'Swiggy me address add ho raha hai';
   } else if (/route ready|waf|token|security|proxy|direct ip|rate limit/.test(text)) {
-    step = telegram ? 'NEW' : 'POOL';
+    step = 'POOL';
     if (/rate limit/.test(text)) {
       // Direct mode me nayi IP nahi; rate-limited number retire hota hai.
       const retrySec = Math.max(1, Math.round((Number(snap.rateLimitRetryMs) || 5000) / 1000));
@@ -865,8 +796,8 @@ function compactStepInfo(snap = {}, stageText = '') {
       now = worldBotMode ? 'Swiggy World Bot ka jawab aa raha hai' : 'Route/WAF ready ho raha hai';
     }
   } else if (/otp wait|refresh|otp.*intezaar|otp.*wait/.test(text)) {
-    step = telegram ? 'REFRESH' : 'INBOX';
-    now = telegram ? 'REFRESH par OTP aa raha hai' : 'OTP inbox check ho raha hai';
+    step = 'INBOX';
+    now = 'OTP inbox check ho raha hai';
   } else if (/verify retry|verify/.test(text)) {
     step = 'VERIFY';
     now = 'OTP verify ho raha hai';
@@ -885,18 +816,15 @@ function compactStepInfo(snap = {}, stageText = '') {
   } else if (/zinda devices|device scan|fresh device ka wait|scanning/.test(text) || snap.scanning) {
     step = 'POOL';
     now = 'Zinda device dhoondh raha hoon';
-  } else if (/hermes ready|telegram hermes ready/.test(text)) {
-    step = 'NEW';
-    now = 'Hermes ready — NEW NUMBER lunga';
   } else if (/temporary error|retry|claim.*fail|number safe/.test(text)) {
-    step = telegram ? 'NEW' : 'POOL';
+    step = 'POOL';
     now = 'Temporary error — khud retry hoga';
   } else if (/result|failed|skipped|aborted/.test(text)) {
-    step = telegram ? 'NEW' : 'POOL';
+    step = 'POOL';
     now = 'Result aaya — agla number lunga';
   } else if (/parallel lanes ready|warm-up|warm up/.test(text)) {
-    step = telegram ? 'NEW' : 'POOL';
-    now = telegram ? 'Hermes + route ready ho rahe hain' : 'Pool + lanes ready ho rahe hain';
+    step = 'POOL';
+    now = 'Pool + lanes ready ho rahe hain';
   } else if (snap.current?.phone || snap.activeNumbers?.length) {
     step = 'OTP';
     now = 'Number process ho raha hai';
@@ -904,46 +832,11 @@ function compactStepInfo(snap = {}, stageText = '') {
     now = truncateUiText(title.replace(/^[^\p{L}\p{N}]+/u, ''), 54);
   }
 
-  // Hermes claim ke beech generic "New number le raha hoon" kaafi nahi hai.
-  // Provider ki taazi latest-screen/click state ho to wahi ek line me dikhao;
-  // route/WAF wala asal stage isse override nahi hoga.
-  if (
-    telegram && step === 'NEW'
-    && !snap.current?.phone && !(snap.activeNumbers || []).length
-    && !/route ready|waf|token|security|proxy|direct ip|rate limit/.test(text)
-  ) {
-    const claimPhase = String(snap.telegramClaimPhase || '').toLowerCase();
-    const clickedButton = truncateUiText(
-      String(snap.telegramLastClickedButton || '').replace(/^[^\p{L}\p{N}]+/u, ''),
-      24
-    );
-    const actionAgeMs = Number(snap.telegramLastActionAt) > 0
-      ? Date.now() - Number(snap.telegramLastActionAt)
-      : Number.POSITIVE_INFINITY;
-    if (/no-matching-button|no-button|no-latest-screen/.test(claimPhase)) {
-      now = 'Latest Hermes screen par NEW/FIND nahi mila';
-    } else if (/latest-screen-different-number/.test(claimPhase)) {
-      now = 'Latest Hermes card alag number ka hai';
-    } else if (/send-start/.test(claimPhase)) {
-      now = '/start bhej kar FIND screen la raha hoon';
-    } else if (/excluded-card/.test(claimPhase)) {
-      now = 'Consumed card mila — NEW NUMBER lunga';
-    } else if (/latest-screen-cycle/.test(claimPhase)) {
-      now = 'Latest Hermes screen dobara padh raha hoon';
-    } else if (clickedButton && (/clicked|click-|wait/.test(claimPhase) || actionAgeMs < 45_000)) {
-      now = `${clickedButton} click — number card ka wait`;
-    } else if (/connect/.test(claimPhase)) {
-      now = 'Hermes connect ho raha hai';
-    }
-  }
-
   // 🌍 World Bot mode ka apna flow — ismein REFRESH/ADDR/route/WAF jaisa kuch
   // nahi: number → OTP → naam → JSON → file → logout.
   const WB_FLOW = ['NUMBER', 'OTP', 'NAME', 'JSON', 'FILE', 'LOGOUT'];
   const WB_STEP = { NEW: 'NUMBER', POOL: 'NUMBER', OTP: 'OTP', REFRESH: 'OTP', VERIFY: 'NAME', ADDR: 'JSON', FRESH: 'JSON' };
-  let flow = telegram
-    ? ['NEW', 'OTP', 'REFRESH', 'VERIFY', 'ADDR', 'FRESH']
-    : ['POOL', 'OTP', 'INBOX', 'VERIFY', 'ADDR', 'FRESH'];
+  let flow = ['POOL', 'OTP', 'INBOX', 'VERIFY', 'ADDR', 'FRESH'];
   if (worldBotMode) {
     step = WB_STEP[step] || 'NUMBER';
     flow = WB_FLOW;
@@ -958,15 +851,6 @@ function compactStepInfo(snap = {}, stageText = '') {
         JSON: 'JSON aate hi file ban kar worker bot par jayegi',
         FILE: 'File jaane ke baad logout hoga',
         LOGOUT: 'Switch Account → Permanent Logout → Yes',
-      }
-    : telegram
-    ? {
-        NEW: 'Number aate hi Swiggy OTP jayega',
-        OTP: 'OTP ke baad REFRESH chalega',
-        REFRESH: 'OTP mila to verify · na mila to NEW NUMBER',
-        VERIFY: 'Fresh banega, phir address add hoga',
-        ADDR: 'Address verify hote hi JSON aayega',
-        FRESH: 'JSON isi chat me bhej diya hai',
       }
     : {
         POOL: 'Device milte hi OTP jayega',
@@ -986,9 +870,9 @@ function compactStepInfo(snap = {}, stageText = '') {
     now,
     flowText,
     next: manualSkip
-      ? (worldBotMode ? 'Batch chalega — naya number aayega' : 'Batch chalega — NEW NUMBER aayega')
+      ? 'Batch chalega — naya number aayega'
       : oneShotOtp
-        ? (worldBotMode ? 'Ye number khatam — naya number aayega' : 'Ye number khatam — route ready karke NEW NUMBER aayega')
+        ? 'Ye number khatam — route recovery ke baad naya number aayega'
         : errorish
           ? (worldBotMode ? 'Bot wahi rahega — number ka faisla hoga' : 'Route recovery hoga — STOP nahi hoga')
           : nextByStep[step],
@@ -998,32 +882,20 @@ function compactStepInfo(snap = {}, stageText = '') {
 
 function compactSourceLine(snap = {}) {
   if (snap.accountEngine === 'swiggy_pro' || snap.swiggyProMode) {
-    const botLabel = String(snap.otpBotLabel || getOtpBotProfile(snap.otpBotProfile || '').label || 'Hermes').toUpperCase();
-    return `🍔 ${mono('SWIGGY PRO')} · 📨 ${mono(botLabel)}`;
+    return `🍔 ${mono('SWIGGY PRO')} · 🔥 ${mono('Firebase')}`;
   }
   if (snap.accountEngine === 'zepto_pro' || snap.zeptoProMode) {
-    const botLabel = String(snap.otpBotLabel || getOtpBotProfile(snap.otpBotProfile || '').label || 'Hermes').toUpperCase();
-    return `🛒 ${mono('ZEPTO PRO')} · 📨 ${mono(botLabel)}`;
+    return `🛒 ${mono('ZEPTO PRO')} · 🔥 ${mono('Firebase')}`;
   }
   if (snap.accountEngine === 'toing_pro' || snap.toingProMode) {
-    const botLabel = String(snap.otpBotLabel || getOtpBotProfile(snap.otpBotProfile || '').label || 'Hermes').toUpperCase();
-    return `🌐 ${mono('TOING PRO')} · 📨 ${mono(botLabel)}`;
+    return `🌐 ${mono('TOING PRO')} · 🔥 ${mono('Firebase')}`;
   }
   if (snap.accountEngine === 'blinkit_pro' || snap.blinkitProMode) {
-    const botLabel = String(snap.otpBotLabel || getOtpBotProfile(snap.otpBotProfile || '').label || 'Hermes').toUpperCase();
-    return `⚡ ${mono('BLINKIT PRO')} · 📨 ${mono(botLabel)}`;
+    return `⚡ ${mono('BLINKIT PRO')} · 🔥 ${mono('Firebase')}`;
   }
   if (snap.accountEngine === 'worldbot' || snap.worldBotMode) {
-    if (snap.sourceMode === 'telegram') {
-      const botLabel = String(snap.otpBotLabel || getOtpBotProfile(snap.otpBotProfile || '').label || 'Hermes').toUpperCase();
-      return `🌍 ${mono('WORLD BOT')} · 📨 ${mono(botLabel)}`;
-    }
     const source = truncateUiText(snap.poolSourceHost || snap.poolSourceName || 'Firebase', 24);
     return `🌍 ${mono('WORLD BOT')} · 🔥 ${mono(source)} · ${mono(`${Number(snap.poolFresh) || 0} fresh`)}`;
-  }
-  if (snap.sourceMode === 'telegram') {
-    const botLabel = String(snap.otpBotLabel || getOtpBotProfile(snap.otpBotProfile || '').label || 'Hermes').toUpperCase();
-    return `📨 ${mono(`${botLabel} ONLY`)} · 🔥 Firebase ${mono('OFF')}`;
   }
   const source = truncateUiText(snap.poolSourceHost || snap.poolSourceName || 'Firebase', 28);
   return `🔥 ${mono(source)} · Pool ${mono(`${Number(snap.poolFresh) || 0} fresh`)}`;
@@ -1054,14 +926,12 @@ export function formatCompactAutopilotCard(snap = state, { stageText = '', final
   const s = snap || {};
   const info = compactStepInfo(s, stageText);
   const active = Array.isArray(s.activeNumbers) ? s.activeNumbers.filter(Boolean) : [];
-  const currentPhone = active[0]?.phone || s.current?.phone || s.telegramCurrentPhone || '';
+  const currentPhone = active[0]?.phone || s.current?.phone || '';
   const phoneText = active.length > 1
     ? `${active.slice(0, 2).map((n) => n.phone).join(', ')} +${active.length - 2}`
     : (currentPhone || '—');
   const retries = (Number(s.serverErrors) || 0)
-    + (Number(s.telegramClaimRetries) || 0)
-    + (Number(s.workerRecoveries) || 0)
-    + (Number(s.telegramInfraRetries) || 0);
+    + (Number(s.workerRecoveries) || 0);
   const fresh = Number(s.fresh) || 0;
   const target = Number(s.target) || 0;
   const wb = s.accountEngine === 'worldbot' || Boolean(s.worldBotMode);
@@ -1076,11 +946,11 @@ export function formatCompactAutopilotCard(snap = state, { stageText = '', final
     time: 'Max time complete',
     manual: 'Aapne STOP kiya',
     stopped: 'STOP kiya gaya',
-    'pool-exhausted': s.sourceMode === 'telegram' ? 'Hermes number nahi mila' : 'Firebase pool khatam',
-    'telegram-setup': s.otpBotLabel ? `${s.otpBotLabel} account setup pending` : 'Hermes account setup pending',
+    'pool-exhausted': 'Firebase pool khatam',
+    'telegram-setup': 'Firebase pool setup pending',
     'firebase-cleared': 'Saare Firebase delete ho gaye',
-    telegram: 'Hermes connection error',
-    firebase: s.sourceMode === 'telegram' ? 'Hermes connection error' : 'Firebase error',
+    telegram: 'Telegram spare-account connection error',
+    firebase: 'Firebase error',
     rate_limited: 'Swiggy rate-limit',
     security_challenge: wb
       ? 'Swiggy ne 3 baar OTP nahi diya — batch safety stop'
@@ -1103,7 +973,7 @@ export function formatCompactAutopilotCard(snap = state, { stageText = '', final
       && !(ext && /waf|route|proxy|solver/i.test(info.detail))
       ? `<i>${esc(info.detail)}</i>` : '',
     progressBar(fresh, target),
-    `📱 ${mono(phoneText)} · ⏱ ${mono(fmtDuration(compactElapsedMs(s)))}${rateText(s) ? ` · ${rateText(s)}` : ''}${s.sourceMode !== 'telegram' && (s.concurrency || 1) > 1 ? ` · ⚡ ${mono(`${Number(s.activeWorkers) || active.length}/${Number(s.concurrency) || 1}`)}` : ''}`,
+    `📱 ${mono(phoneText)} · ⏱ ${mono(fmtDuration(compactElapsedMs(s)))}${rateText(s) ? ` · ${rateText(s)}` : ''}${(s.concurrency || 1) > 1 ? ` · ⚡ ${mono(`${Number(s.activeWorkers) || active.length}/${Number(s.concurrency) || 1}`)}` : ''}`,
     compactSourceLine(s),
     s.shardEnabled ? `🧩 ${mono(`SHARE ${s.shardShare || ''}`)} <i>· pool ka apna hissa, koi ladai nahi</i>` : '',
     // 🌍 External-engine mode me route/proxy ki koi line nahi (owner ka rule).
@@ -1123,7 +993,7 @@ export function formatCompactAutopilotCard(snap = state, { stageText = '', final
   const wbTrouble = final && wb && (Number(s.failed) > 0
     || ['worldbot-setup', 'worldbot-offline', 'circuit_breaker', 'waf_stuck'].includes(String(s.stopReason)));
   if (wbTrouble) {
-    lines.push(sub('World Bot na chale to Settings → 🧩 OTP bot + Chromium chuno — number + OTP wahi OTP bot se aayega.'));
+    lines.push(sub('World Bot na chale to Settings → 🧩 Chromium mode chuno — number + OTP Firebase pool se aayega.'));
   }
   if (final && Array.isArray(s.freshAccounts) && s.freshAccounts.length) {
     const latest = s.freshAccounts.slice(-5);
@@ -1143,9 +1013,8 @@ function statsLines() {
 function idleCard() {
   if (state.running) return formatCompactAutopilotCard(state);
   if (state.finishedAt) return formatCompactAutopilotCard(state, { final: true });
-  const telegram = state.sourceMode === 'telegram';
   return statusCard('🟢 READY', [
-    mono(telegram ? '[NEW] › OTP › REFRESH › VERIFY › ADDR › FRESH' : '[POOL] › OTP › INBOX › VERIFY › ADDR › FRESH'),
+    mono('[POOL] › OTP › INBOX › VERIFY › ADDR › FRESH'),
     '<b>Abhi:</b> START ka wait hai',
     compactSourceLine(state),
     `🎯 ${mono(`${state.target || envInt('PREMIUM_BATCH_TARGET', 100)} fresh`)} · ⏱ ${mono(`${state.maxMinutes || envInt('PREMIUM_BATCH_MAX_MINUTES', 120)} min`)}`,
@@ -1289,57 +1158,25 @@ export async function startAutopilot(opts = {}) {
   const blinkitProMode = accountEngine === 'blinkit_pro';
   const bypassBridgeMode = worldBotMode || toingProMode || zeptoProMode || swiggyProMode || blinkitProMode;
   const allowOffline = s('allowOffline', String(process.env.PREMIUM_ALLOW_OFFLINE_DEVICES || '') === '1') === true;
-  const telegramSetting = s('telegramOtpMode', false) === true;
-  const resolvedSourceMode = resolveAutopilotNumberSource({
-    ...opts,
-    telegramSetting,
-  });
   // 🌍 World Bot aur Toing Pro mode me Swiggy ka kaam external server karta hai;
-  // number + OTP telegram OTP bot (Hermes/Hathi) ya Firebase pool se aate hain.
-  const sourceMode = bypassBridgeMode
-    ? (resolvedSourceMode === 'firebase' ? 'firebase' : 'telegram')
-    : resolvedSourceMode;
+  // number + OTP hamesha Firebase pool se aate hain.
+  const sourceMode = 'firebase';
   if (toingProMode) {
-    console.log(`[Autopilot] 🌐 Toing Pro mode — number/OTP ${sourceMode === 'telegram' ? 'Telegram OTP bot' : 'Firebase pool'} (Swiggy bridge/WAF OFF).`);
+    console.log('[Autopilot] 🌐 Toing Pro mode — number/OTP Firebase pool (Swiggy bridge/WAF OFF).');
   } else if (zeptoProMode) {
-    console.log(`[Autopilot] 🛒 Zepto Pro mode — number/OTP ${sourceMode === 'telegram' ? 'Telegram OTP bot' : 'Firebase pool'} (Swiggy bridge/WAF OFF).`);
+    console.log('[Autopilot] 🛒 Zepto Pro mode — number/OTP Firebase pool (Swiggy bridge/WAF OFF).');
   } else if (swiggyProMode) {
-    console.log(`[Autopilot] 🍔 Swiggy Pro mode — number/OTP ${sourceMode === 'telegram' ? 'Telegram OTP bot' : 'Firebase pool'} (Swiggy bridge/WAF OFF; registered = fauran skip).`);
+    console.log('[Autopilot] 🍔 Swiggy Pro mode — number/OTP Firebase pool (Swiggy bridge/WAF OFF; registered = fauran skip).');
   } else if (blinkitProMode) {
-    console.log(`[Autopilot] ⚡ Blinkit Pro mode — number/OTP ${sourceMode === 'telegram' ? 'Telegram OTP bot' : 'Firebase pool'} (Swiggy bridge/WAF OFF).`);
+    console.log('[Autopilot] ⚡ Blinkit Pro mode — number/OTP Firebase pool (Swiggy bridge/WAF OFF).');
   } else if (worldBotMode) {
-    console.log(`[Autopilot] 🌍 World Bot mode — number source ${sourceMode === 'telegram' ? 'Telegram OTP bot' : 'Firebase pool'} (proxy/WAF OFF).`);
-  }
-  // Kaunsa OTP bot: START par owner ka selection > bot setting > Hermes.
-  // Config isi active profile se banega, isliye setActiveOtpBotProfile()
-  // getTelegramOtpConfig() se PEHLE chalta hai.
-  const otpBotProfileId = normalizeOtpBotProfileId(
-    opts.otpBot || opts.otpBotProfile || s('otpBotProfile', 'hermes')
-  );
-  const otpBotProfile = getOtpBotProfile(otpBotProfileId);
-  if (sourceMode === 'telegram') {
-    try { setActiveOtpBotProfile(otpBotProfileId); } catch {}
+    console.log('[Autopilot] 🌍 World Bot mode — number source Firebase pool (proxy/WAF OFF).');
   }
   const telegramCfg = (() => {
     try { return getTelegramOtpConfig(); } catch { return null; }
   })();
-  const telegramStatus = (() => {
-    try { return getTelegramOtpStatus(); } catch { return {}; }
-  })();
-  const telegramTimeoutNumber = Number(
-    opts.telegramOtpTimeoutMs ?? s('telegramOtpTimeoutMs', envInt('TELEGRAM_OTP_TIMEOUT_MS', 20_000))
-  );
-  const telegramOtpTimeoutMs = Number.isFinite(telegramTimeoutNumber)
-    ? Math.max(1_000, telegramTimeoutNumber)
-    : 20_000;
-  const telegramRefreshNumber = Number(
-    opts.telegramOtpRefreshMs ?? s('telegramOtpRefreshMs', envInt('TELEGRAM_OTP_REFRESH_MS', 2_500))
-  );
-  const telegramOtpRefreshMs = Number.isFinite(telegramRefreshNumber)
-    ? Math.max(800, telegramRefreshNumber)
-    : 2_500;
-  const telegramMode = sourceMode === 'telegram';
-  if (telegramMode && telegramStatus.loginInProgress) {
+  const telegramStatus = await telegramUserClientStatus().catch(() => ({}));
+  if (telegramStatus.loginInProgress) {
     return { ok: false, reason: 'telegram-login-in-progress' };
   }
   // Ek refill me device scan ka hard time budget. Iske baad full pool ka
@@ -1359,16 +1196,8 @@ export async function startAutopilot(opts = {}) {
     widenLastSeenByDoubling: true,
     numberSource: sourceMode,
     source: sourceMode,
-    telegramOtpMode: telegramMode,
-    telegramOtpTimeoutMs,
-    telegramOtpRefreshMs,
-    telegramWaitMs: 0,
     // Pipeline isi field par world-bot flow chunta hai.
     accountEngine,
-    // Pipeline/engines ko konsa OTP bot active hai ye bhi chahiye
-    // (pehle sirf state snapshot me tha; toing/zepto engine fallback
-    // getSetting par the — ab explicit yahin se jayega).
-    otpBotProfile: otpBotProfile.id,
   };
 
   ui = opts.ui && typeof opts.ui.update === 'function' ? opts.ui : ui;
@@ -1392,22 +1221,12 @@ export async function startAutopilot(opts = {}) {
     proxyMode: proxyPool.proxyMode?.() || 'auto',
     current: null, activeNumbers: [], history: [], freshAccounts: [], lastError: '',
     sourceMode,
-    otpBotProfile: telegramMode ? otpBotProfile.id : '',
-    otpBotLabel: telegramMode ? otpBotProfile.label : '',
-    telegramBotUsername: telegramMode ? (telegramCfg?.botUsername || otpBotProfile.username) : '',
-    telegramOtpTimeoutMs,
-    telegramOtpRefreshMs,
-    telegramConfigured: telegramMode ? Boolean(telegramCfg?.configured) : false,
-    telegramConnected: telegramMode ? Boolean(telegramStatus.connected) : false,
-    telegramAuthorized: telegramMode ? Boolean(telegramStatus.authorized) : false,
-    telegramLoginInProgress: telegramMode ? Boolean(telegramStatus.loginInProgress) : false,
-    telegramMissing: telegramMode ? [...(telegramCfg?.missing || telegramStatus.missing || [])] : [],
-    telegramMe: telegramMode ? (telegramStatus.me || telegramStatus.accountLabel || '') : '',
-    telegramCurrentPhone: '',
-    telegramClaimed: 0,
-    telegramRejected: 0,
-    telegramInfraRetries: 0,
-    telegramClaimRetries: 0,
+    telegramConfigured: Boolean(telegramCfg?.configured),
+    telegramConnected: Boolean(telegramStatus.connected),
+    telegramAuthorized: Boolean(telegramStatus.authorized),
+    telegramLoginInProgress: Boolean(telegramStatus.loginInProgress),
+    telegramMissing: [...(telegramCfg?.missing || telegramStatus.missing || [])],
+    telegramMe: telegramStatus.me || '',
     workerRecoveries: 0,
     neverStop,
     accountEngine,
@@ -1426,10 +1245,10 @@ export async function startAutopilot(opts = {}) {
     addressAdded: 0,
     addressFailed: 0,
     telegramLastCheckedAt: 0,
-    poolLoaded: telegramMode, poolTotal: 0, poolFresh: 0,
-    poolSourceId: '', poolSourceName: telegramMode ? 'Telegram Hermes' : '', poolSourceHost: '',
+    poolLoaded: false, poolTotal: 0, poolFresh: 0,
+    poolSourceId: '', poolSourceName: '', poolSourceHost: '',
     poolSourcesTried: 0, poolSourcesTotal: 0, poolSourceErrors: 0,
-    poolEmptySources: 0, poolStatus: telegramMode ? 'ready' : 'loading',
+    poolEmptySources: 0, poolStatus: 'loading',
     scanning: false, scanChecked: 0, scanTotalProbes: 0,
     scanUniqueChecked: 0, scanTotalDevices: 0, scanPass: 1,
     scanWindowMs: Number(otpCfg.activeWindowMs) || 0, scanBestActivityMs: 0, scanBestActivityAgeMs: 0, scanFresh: 0,
@@ -1452,7 +1271,6 @@ export async function startAutopilot(opts = {}) {
       maxMinutes,
       gapMs,
       sourceMode,
-      otpBot: telegramMode ? otpBotProfileId : '',
       userId: String(opts.userId || ''),
       startedAt: Date.now(),
       lastEndReason: '',
@@ -1612,17 +1430,7 @@ export async function startAutopilot(opts = {}) {
   };
 
   try {
-    if (telegramMode) {
-      runSources = [];
-      state.poolSourcesTotal = 0;
-      state.poolSourcesTried = 0;
-      state.poolSourceId = '';
-      state.poolSourceName = 'Telegram Hermes';
-      state.poolSourceHost = '';
-      state.telegramBotUsername = telegramCfg?.botUsername || telegramStatus.botUsername || state.telegramBotUsername || '';
-      state.telegramConfigured = Boolean(telegramCfg?.configured);
-      state.telegramMissing = [...(telegramCfg?.missing || telegramStatus.missing || [])];
-    } else {
+    {
       // Dynamic Firebase — saare saved sources ACTIVE pool me hain.
       // First-try source pehle load hota hai; woh khali/error/exhaust ho
       // to baaki ACTIVE sources isi batch me khud try honge. User ko kisi
@@ -1641,35 +1449,19 @@ export async function startAutopilot(opts = {}) {
         if (isFirebaseSourceListCleared()) {
           endReason = 'firebase-cleared';
           state.stopReason = 'firebase-cleared';
-          state.lastError = 'Saare Firebase delete ho gaye — Settings → Firebase Sources me naya DB add karo (ya START se Hermes/HardXotp chuno).';
+          state.lastError = 'Saare Firebase delete ho gaye — Settings → Firebase Sources me naya DB add karo.';
           state.poolStatus = 'error';
           state.poolLoaded = true;
           await push(progressCard(section('🔥 Firebase Delete Ho Gaye', [
             esc(state.lastError),
             ``,
-            sub('Naya DB add karte hi seeding/health wapas chalega; Hermes ya HardXotp mode Firebase ke bina chalta hai.'),
+            sub('Naya DB add karte hi seeding/health wapas chalega.'),
           ].join('\n'))), stopRows());
         }
       }
     }
 
-    if (telegramMode && !telegramCfg?.configured) {
-      endReason = 'telegram-setup';
-      state.stopReason = 'telegram-setup';
-      state.lastError = `${otpBotProfile.label} account setup pending`;
-      state.telegramConfigured = false;
-      state.telegramMissing = [...(telegramCfg?.missing || [])];
-      await push(section(
-        `⚙️ ${otpBotProfile.label} Setup Pending`,
-        telegramOtpSetupHintLines(telegramCfg || undefined).join('\n')
-      ), [
-        [{ text: '👤 Add Telegram Account', callback_data: 'ap_telegram_account', style: 'primary' }],
-        [{ text: '⚙️ Settings', callback_data: 'ap_settings' }, { text: '🏠 Menu', callback_data: 'ap_home', style: 'primary' }],
-      ]);
-      return { ok: false, reason: 'telegram-setup' };
-    }
-
-    if (!telegramMode && !isFirebaseConfigured()) {
+    if (!isFirebaseConfigured()) {
       endReason = 'firebase';
       await push(section('⚙️ Firebase Setup Pending', firebaseSetupHintLines().join('\n')), [
         [{ text: '🏠 Menu', callback_data: 'ap_home', style: 'primary' }],
@@ -1686,9 +1478,7 @@ export async function startAutopilot(opts = {}) {
     await push(progressCard(section('🔥 Warm-up', worldBotMode
       // 🌍 World Bot mode: Swiggy ka kaam bot karta hai — proxy/WAF/route ka
       // koi zikr nahi (owner: "ek line bhi nahi dikhni chahiye").
-      ? 'OTP bot + Swiggy World Bot ready ho rahe hain'
-      : telegramMode
-        ? 'Hermes + route/WAF ready ho rahe hain'
+      ? 'Swiggy World Bot ready ho raha hai'
         : 'Pool + route/WAF ready ho rahe hain')), stopRows());
 
     // Proxy assign — pehli enabled proxy (round-robin se). WAF token bhi
@@ -1729,9 +1519,9 @@ export async function startAutopilot(opts = {}) {
           return { skipped: true, reason: 'direct-mode' };
         }
         const r = await proxyPool.ensureFreeProxies({
-          // Telegram me lane 1 hai, phir bhi WAF/rate-limit se bachne ke
-          // liye sequential backup IPs chahiye. Sirf lane-count ginna pool
-          // ko 1-10 par rok kar result slow kar deta tha.
+          // WAF/rate-limit se bachne ke liye sequential backup IPs chahiye.
+          // Sirf lane-count ginna pool ko 1-10 par rok kar result slow kar
+          // deta tha.
           min: Math.max(12, requestedConcurrency),
           want: FREE_PROXY_TARGET_COUNT,
         });
@@ -1743,67 +1533,16 @@ export async function startAutopilot(opts = {}) {
         return r;
       } catch { return null; }
     })();
-    // Hermes single-lane hai: 30 backup proxies probe hone tak pehla
-    // NEW/FIND click rokna hi 4-minute wale NEW-stuck ki ek wajah tha.
-    // Free probing background me jaari rahegi, lekin start/warm-up sirf
-    // 12s tak uska wait karega (agar pehle se usable route hai to bilkul
-    // nahi). Firebase ki 10-lane route ginti ke liye purana full wait hai.
-    const freeStartWaitMs = telegramMode && !(Number(ps.usableCount) > 0) ? 12_000 : 0;
-    const freeStartPromise = freeStartWaitMs > 0
-      ? Promise.race([
-          freePromise,
-          sleep(freeStartWaitMs, () => state.stopRequested).then(() => null),
-        ])
-      : freePromise;
+    // Free probing background me jaari rahegi — start/warm-up uska wait
+    // nahi karta.
+    const freeStartPromise = freePromise;
 
     // Pool load (bada node — ek baar, zarurat par refresh). YE WAF warm-up ke
     // SAATH parallel chalega — pehle dono ek-ke-peeche-ek the isliye pehla
     // number 30-60s baad ja kar start hota tha.
     let pool = [];
     let poolLoadedAt = 0;
-    const syncTelegramState = (checkedAt = Date.now()) => {
-      if (!telegramMode) return;
-      let sNow = {};
-      try { sNow = getTelegramOtpStatus(); } catch {}
-      state.telegramBotUsername = sNow.botUsername || telegramCfg?.botUsername || state.telegramBotUsername || '';
-      state.telegramConfigured = Boolean(sNow.configured ?? telegramCfg?.configured);
-      state.telegramAuthorized = Boolean(sNow.authorized ?? sNow.isAuthorized);
-      state.telegramConnected = Boolean(sNow.connected ?? sNow.ok ?? state.telegramConnected);
-      state.telegramLoginInProgress = Boolean(sNow.loginInProgress);
-      state.telegramMissing = [...(sNow.missing || telegramCfg?.missing || [])];
-      state.telegramMe = sNow.me || sNow.accountLabel || state.telegramMe || '';
-      state.telegramCurrentPhone = sNow.currentPhone || state.telegramCurrentPhone || '';
-      state.telegramLastCheckedAt = checkedAt;
-      state.poolLoaded = true;
-      state.poolTotal = 0;
-      state.poolFresh = 0;
-      state.poolStatus = state.stopRequested ? 'stopped' : 'ready';
-      state.poolSourceId = '';
-      state.poolSourceName = 'Telegram Hermes';
-      state.poolSourceHost = '';
-      state.poolSourcesTried = 0;
-      state.poolSourcesTotal = 0;
-      state.poolSourceErrors = 0;
-      state.poolEmptySources = 0;
-      state.scanning = false;
-      state.scanChecked = 0;
-      state.scanTotalProbes = 0;
-      state.scanUniqueChecked = 0;
-      state.scanTotalDevices = 0;
-      state.scanFresh = 0;
-      state.scanCandidateOnline = state.telegramAuthorized || state.telegramConnected ? 1 : 0;
-      state.scanCandidateUnknown = 0;
-      state.scanCandidateOffline = 0;
-      state.scanBestActivityMs = 0;
-      state.scanBestActivityAgeMs = 0;
-    };
     const loadPool = async () => {
-      if (telegramMode) {
-        pool = [];
-        poolLoadedAt = Date.now();
-        syncTelegramState(poolLoadedAt);
-        return pool;
-      }
       const nextPool = await listPoolNumbers();
       pool = nextPool;
       poolLoadedAt = Date.now();
@@ -1822,58 +1561,6 @@ export async function startAutopilot(opts = {}) {
       return freshEntriesFrom(pool).filter((e) => !gateNeedsDevice || e.deviceId).length;
     };
     const loadInitialPool = async () => {
-      if (telegramMode) {
-        pool = [];
-        poolLoadedAt = Date.now();
-        syncTelegramState(poolLoadedAt);
-        for (let attempt = 1; attempt <= 5; attempt++) {
-        try {
-          const check = await verifyTelegramOtpConnection({ sendStartIfEmpty: true });
-          if (check && check.ok === false) {
-            throw new Error(check.reason || check.error || 'Telegram Hermes connect nahi hua');
-          }
-          if (
-            check && (
-              check.configured === false
-              || check.connected === false
-              || check.authorized === false
-              || check.isAuthorized === false
-            )
-          ) {
-            throw new Error(check.reason || check.error || 'Telegram spare account authorized nahi hai');
-          }
-          syncTelegramState(Date.now());
-          if (!state.telegramConnected) state.telegramConnected = true;
-          if (!state.telegramAuthorized) state.telegramAuthorized = true;
-          state.lastError = '';
-          await push(progressCard(section(`📨 ${otpBotProfile.label} Ready`, [
-            `› @${esc(String(state.telegramBotUsername || telegramCfg?.botUsername || otpBotProfile.username).replace(/^@+/, ''))} connected hai${state.telegramMe ? ` (${esc(state.telegramMe)})` : ''}.`,
-            `› ${otpBotProfile.id === 'chauhan'
-              ? 'GET NUMBERS se number, phir VIEW MESSAGES se OTP'
-              : `Har naya number NEW NUMBER (warna FIND NUMBER) se aayega; OTP ${otpBotProfile.refreshLabel || 'REFRESH'} se check hoga`}; OTP ${Math.round(telegramOtpTimeoutMs / 1000)}s tak dekhunga.`,
-            sub('Firebase pool/device scan bypass hai — Telegram only mode me fallback OFF hai.'),
-          ].join('\n'))), stopRows());
-          return pool;
-        } catch (e) {
-          const message = String(e?.message || e || 'Telegram Hermes connect nahi hua');
-          state.telegramConnected = false;
-          state.poolStatus = 'error';
-          syncTelegramState(Date.now());
-          state.poolStatus = 'error';
-          if (attempt < 5 && !state.stopRequested) {
-            state.telegramClaimRetries = (state.telegramClaimRetries || 0) + 1;
-            const waitMs = Math.min(12_000, 2_000 * (2 ** (attempt - 1)));
-            await push(progressCard(section('↻ Hermes Retry', [
-              'Connection abhi nahi bana — batch band nahi ho raha.',
-              `Chhota wait ke baad dobara try hoga. ${esc(truncateUiText(message, 90))}`,
-            ].join('\n'))), stopRows());
-            await sleep(waitMs, () => state.stopRequested);
-            continue;
-          }
-          throw new Error(message);
-        }
-        }
-      }
       if (!runSources.length) {
         await loadPool();
         return pool;
@@ -1980,7 +1667,7 @@ export async function startAutopilot(opts = {}) {
         }
         wafPool.loadFromDb?.();
         wafTok = await getLiveSwiggyWafToken(false, {
-          solveBudgetMs: telegramMode ? WAF_SOLVE_RELIABLE_BUDGET_MS : WAF_SOLVE_FAST_BUDGET_MS,
+          solveBudgetMs: WAF_SOLVE_FAST_BUDGET_MS,
         });
         console.log(wafTok ? '[Autopilot] WAF token ready (warm start).' : '[Autopilot] WAF token nahi mila (Chromium?) — raw mode me chalega.');
       } catch (e) {
@@ -2074,7 +1761,7 @@ export async function startAutopilot(opts = {}) {
     await poolPromise; // pool ready — warm-up abhi bhi background me ho sakta hai
     // 🔁 Never-stop: Firebase ka ek network error (ya khali source) poori
     // batch ko na mare — kuch retry ke baad bhi na chale to hi fatal.
-    if (!telegramMode && !pool.length && state.lastError && neverStop) {
+    if (!pool.length && state.lastError && neverStop) {
       for (let attempt = 1; attempt <= 3; attempt++) {
         if (state.stopRequested) break;
         console.log(`[Autopilot] ↻ Pool load retry ${attempt}/3 — ${String(state.lastError).slice(0, 120)}`);
@@ -2087,13 +1774,12 @@ export async function startAutopilot(opts = {}) {
         if (pool.length) { state.lastError = ''; break; }
       }
     }
-    if (!telegramMode && !pool.length && state.lastError) throw new Error(state.lastError); // Firebase error ko fatal hi rakho (pehle wala behavior)
+    if (!pool.length && state.lastError) throw new Error(state.lastError); // Firebase error ko fatal hi rakho (pehle wala behavior)
 
     // RUNNING card ab pool ke ASAL numbers ke saath (pehle 0/0 dikhta tha)
     await push(idleCard(), stopRows());
 
     const refreshIfStale = async () => {
-      if (telegramMode) return;
       if (Date.now() - poolLoadedAt > 10 * 60_000) {
         try { await loadPool(); } catch (e) { state.lastError = e?.message || 'pool refresh fail'; }
       }
@@ -2101,8 +1787,6 @@ export async function startAutopilot(opts = {}) {
 
     // Har actual attempt ek hi baar: neeche attemptedThisRun lock is number ko
     // outcome/exception kuch bhi ho, isi run me dobara select nahi hone deta.
-    const telegramClaimedThisRun = new Set();
-    const telegramRejectedThisRun = new Set();
     // Is run me extract/send ho chuke numbers — ledger ke ilawa in-memory
     // hard stop, taaki koi purani hot/retry queue entry inhe dobara na uthaye.
     const extractedThisRun = new Set();
@@ -2535,112 +2219,6 @@ export async function startAutopilot(opts = {}) {
       } catch { return ''; }
     };
 
-    // Telegram/Hermes me number claim karna ek asal side-effect hai: FIND /
-    // NEW ke baad current card badal jata hai. Isliye route/WAF token ka
-    // intezaam claim se PEHLE hoga. Pehle worker pehle Hermes number le
-    // leta tha, phir tokenless/solve-cooling route par bhej kar use infra
-    // failure me consume kar deta tha. Ab zyada se zyada 3 routes tayyar
-    // hongi; challenged route token ke baghair aage nahi
-    // jayegi. Clean/manual route par solve fail ho tab bhi ek raw attempt
-    // allowed hai, kyunki us IP par Swiggy homepage clean aa chuki hoti hai
-    // aur bridge ke paas apni Android/browser recovery bhi hai.
-    const prepareLaneRouteBeforeClaim = async (lane) => {
-      if (!telegramMode) return true;
-      // Hermes startup ab free-proxy probing ke poora khatam hone ka wait
-      // nahi karta; background me nayi routes aayein to agli claim se
-      // pehle summary taaza kar lo, warna ps purana OFF snapshot reh jayega.
-      try { ps = proxyPool.proxySummary(); } catch {}
-      const attemptedRoutes = new Set();
-      let notified = false;
-      const notifyPreparing = async (routeLabel) => {
-        const now = Date.now();
-        if (notified || (lane.routePrepNoticeAt && now - lane.routePrepNoticeAt < 30_000)) return;
-        notified = true;
-        lane.routePrepNoticeAt = now;
-        await push(progressCard(section('🛡 Route Ready — Phir NEW NUMBER', [
-          `› Lane ${lane.id} ki route <code>${esc(routeLabel || 'direct')}</code> par WAF token solve ho raha hai.`,
-          '› Pehle IP/token ready hoga, phir <b>NEW NUMBER</b> claim hoga — purana OTP-failed number dobara nahi chalega.',
-          sub('Token jaldi mil jaye to solve turant khatam ho jayega; clean route par fast solve, challenged/direct route par reliable budget 45s tak hai.'),
-        ].join('\n'))), stopRows());
-      };
-
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (state.stopRequested) return false;
-        if (!ensureLaneRoute(lane)) return false;
-
-        const routeKey = lane.proxy?.id ? `proxy:${lane.proxy.id}` : 'direct';
-        if (attemptedRoutes.has(routeKey)) return false;
-        attemptedRoutes.add(routeKey);
-
-        // Isi route par pichhla number asal Swiggy response tak gaya tha
-        // (OTP send/verify stage paar hua). Token solver fail hone ke
-        // bawjood ye route raw kaam kar chuki hai — har agle number se
-        // pehle dobara solver ghuma kar use churn mat karo. Infra outcome
-        // aate hi ye raw-ok nishan saaf ho jata hai.
-        if (lane.rawRouteOkKey && lane.rawRouteOkKey === routeKey) return true;
-
-        if (!lane.proxy?.id) {
-          await notifyPreparing('direct');
-          const token = await solveLaneToken(lane, false, WAF_SOLVE_RELIABLE_BUDGET_MS);
-          if (state.stopRequested) return false;
-          if (token) return true;
-          if (ps.enabled) {
-            const next = rotateLaneProxy(lane, '', { countRotation: true });
-            if (next) continue;
-          }
-          // Direct-only / koi proxy free nahi: bridge ki raw + Android /
-          // browser recovery ko ek mauqa do. OTP fail par ye number
-          // one-shot consumed hoga aur recovery agle NEW ke liye hogi.
-          return true;
-        }
-
-        let routeState = {};
-        try { routeState = proxyPool.getProxyRouteState(lane.proxy.id) || {}; } catch {}
-        const readiness = routeClaimReadiness({ proxy: lane.proxy, routeState });
-        if (readiness.ready) return true;
-
-        if (readiness.action === 'rotate') {
-          const failedId = lane.proxy.id;
-          const next = rotateLaneProxy(lane, failedId, { countRotation: true });
-          if (next && next.id !== failedId) continue;
-          maybeRefillFreeProxies();
-          return false;
-        }
-
-        await notifyPreparing(lane.proxy.label || lane.proxy.id);
-        // Challenged IP ko token ke baghair aage nahi bhejenge, isliye
-        // reliable budget. Clean/manual IP par fast solve kaafi hai —
-        // fail ho to neeche raw fallback hai, aur agar wo bhi infra de to
-        // outcome branch nayi route par reliable solve karega. Har clean
-        // route par pehle se 45s jalana throughput ko bina wajah marega.
-        const token = await solveLaneToken(
-          lane,
-          false,
-          readiness.rawFallback ? WAF_SOLVE_FAST_BUDGET_MS : WAF_SOLVE_RELIABLE_BUDGET_MS
-        );
-        if (state.stopRequested) return false;
-        try { routeState = proxyPool.getProxyRouteState(lane.proxy.id) || {}; } catch {}
-        if (token || routeState.tokenReady) return true;
-
-        let chromeFound = true;
-        try { chromeFound = Boolean(getChromeStatus()?.found); } catch {}
-        const challenged = String(lane.proxy.quality || '').toLowerCase() === 'challenged';
-        if (!chromeFound && !challenged) return true;
-        if (chromeFound && readiness.rawFallback) return true;
-
-        const failedId = lane.proxy.id;
-        const next = rotateLaneProxy(lane, failedId, { countRotation: true });
-        if (next && next.id !== failedId) continue;
-        // Chrome hi nahi aur sirf challenged route bachi hai to raw bridge
-        // recovery hi aakhri mauqa hai; warna tokenless challenged IP par
-        // number claim karke jalana sahi nahi.
-        return !chromeFound;
-      }
-
-      maybeRefillFreeProxies();
-      return false;
-    };
-
     let freshWaitUntil = 0;
     const resetPoolScanStateForSourceSwitch = () => {
       hotQueue.length = 0;
@@ -2666,7 +2244,7 @@ export async function startAutopilot(opts = {}) {
     // Active number hote hue switch kabhi nahi: uska OTP purani DB ke
     // messages node me aayega.
     const tryRotateRunSource = async (why = 'pool-exhausted') => {
-      if (telegramMode || !runSources.length || activePhones.size || state.stopRequested) return false;
+      if (!runSources.length || activePhones.size || state.stopRequested) return false;
       const fromName = state.poolSourceName || currentRunSource?.name || 'current source';
       let sawSuccessfulLoad = false;
       let lastSourceError = '';
@@ -2736,112 +2314,11 @@ export async function startAutopilot(opts = {}) {
       }
       return false;
     };
-    let telegramClaimRetryStreak = 0;
     const claimNextPick = () => withClaimLock(async () => {
     for (;;) {
       if (state.stopRequested) return { status: 'stopped' };
       if (state.fresh >= target) return { status: 'target' };
       if (state.fresh + activePhones.size >= target) return { status: 'waiting', waitMs: 500 };
-      if (telegramMode) {
-        syncTelegramState(Date.now());
-        if (activePhones.size) return { status: 'waiting', waitMs: 1_000 };
-
-        const excluded = new Set([
-          ...telegramClaimedThisRun,
-          ...telegramRejectedThisRun,
-          ...extractedThisRun,
-          ...otpFailedThisRun,
-          ...manualSkippedThisRun,
-          ...staleThisRun,
-          ...activePhones,
-        ].map(String));
-        const acceptTelegramEntry = async (entry) => {
-          const phone = String(entry?.phone || '').replace(/\D/g, '').slice(-10);
-          const ok = Boolean(
-            /^[6-9]\d{9}$/.test(phone)
-            && !isEntryActive(entry)
-            && !telegramClaimedThisRun.has(phone)
-            && !telegramRejectedThisRun.has(phone)
-            && !extractedThisRun.has(phone)
-            && !phoneConsumedThisRun(phone)
-            && !staleThisRun.has(phone)
-            && !isPhoneBlockedByPremiumLedger(phone, { service: blinkitProMode ? 'blinkit' : '' })
-          );
-          if (!ok) {
-            if (phone) {
-              telegramRejectedThisRun.add(phone);
-              state.telegramRejected = telegramRejectedThisRun.size;
-            }
-            syncTelegramState(Date.now());
-            if (!state.telegramConnected) state.telegramConnected = true;
-            if (!state.telegramAuthorized) state.telegramAuthorized = true;
-            state.telegramRejected = telegramRejectedThisRun.size;
-          }
-          return ok;
-        };
-
-        let entry;
-        try {
-          entry = await getNextTelegramNumber({
-            forceNew: true,
-            excludePhones: [...excluded],
-            maxAttempts: 8,
-            timeoutMs: telegramOtpTimeoutMs,
-            acceptEntry: acceptTelegramEntry,
-            shouldAbort: () => state.stopRequested,
-          });
-        } catch (e) {
-          const message = String(e?.message || e || 'Telegram Hermes se usable number nahi mila');
-          state.lastError = message.slice(0, 240);
-          syncTelegramState(Date.now());
-          state.telegramRejected = telegramRejectedThisRun.size;
-          if (state.stopRequested) return { status: 'stopped' };
-          const terminalSetup = telegramCfg?.configured === false
-            || /not configured|missing.*(api|session)|install teleproto|login in progress/i.test(message);
-          if (terminalSetup) return { status: 'exhausted' };
-          // Hermes/MTProto ki temporary rukawat par pura batch force-stop
-          // nahi hoga. Worker chhota backoff lekar NEW NUMBER phir try karega;
-          // target/max-time/manual STOP hi normal end points rahenge.
-          telegramClaimRetryStreak += 1;
-          state.telegramClaimRetries = (state.telegramClaimRetries || 0) + 1;
-          return {
-            status: 'claim-retry',
-            waitMs: Math.min(15_000, 2_000 * (2 ** Math.min(3, telegramClaimRetryStreak - 1))),
-            error: message,
-          };
-        }
-
-        syncTelegramState(Date.now());
-        if (!state.telegramConnected) state.telegramConnected = true;
-        if (!state.telegramAuthorized) state.telegramAuthorized = true;
-        const phone = String(entry.phone).replace(/\D/g, '').slice(-10);
-        telegramClaimRetryStreak = 0;
-        telegramClaimedThisRun.add(phone);
-        state.telegramClaimed = telegramClaimedThisRun.size;
-        state.telegramCurrentPhone = phone;
-        state.telegramLastCheckedAt = Date.now();
-        state.lastError = '';
-
-        const picked = {
-          entry: {
-            ...entry,
-            phone,
-            source: 'telegram',
-            otpProvider: 'telegram',
-            sourceMode: 'telegram',
-            telegramBotUsername: entry.telegramBotUsername || state.telegramBotUsername || telegramCfg?.botUsername || '',
-            noPatch: true,
-          },
-          lastActivityMs: Date.now(),
-          windowMs: telegramOtpTimeoutMs,
-          checkedAt: Date.now(),
-          onlineFallback: true,
-          telegram: true,
-        };
-        if (state.fresh + activePhones.size >= target) return { status: 'waiting', waitMs: 500 };
-        if (!claimPickedEntry(picked.entry)) return { status: 'waiting', waitMs: 250 };
-        return { status: 'picked', picked };
-      }
       state.poolFresh = freshEntriesFrom(pool).length;
       let picked = takeFromHotQueue();
 
@@ -2939,7 +2416,7 @@ export async function startAutopilot(opts = {}) {
 
     // Pehla scan yahin — WAF warm-up ke parallel me hi (ensureWarm pehle
     // OTP se pehle token confirm karega).
-    if (!telegramMode && gateOn) await refillHotQueue();
+    if (gateOn) await refillHotQueue();
 
     // Distinct routes tay hone ke baad asal lane count final karo. Free
     // auto-fetch pool/scan ke parallel chal raha tha; uske baghair lanes
@@ -3045,21 +2522,6 @@ export async function startAutopilot(opts = {}) {
           }
           const failLimit = (ps.enabled ? 10 : 6) * laneCount;
           if (state.consecutiveFails >= failLimit) {
-            if (telegramMode) {
-              // Hermes-only batch ko generic fail streak par force-stop
-              // nahi karna. Ye sirf recovery checkpoint hai: counters reset,
-              // chhota saans, phir NEW NUMBER se kaam jaari. Target/max-time/
-              // manual STOP hi batch khatam karenge.
-              state.consecutiveFails = 0;
-              lane.consecutiveFails = 0;
-              state.workerRecoveries = (state.workerRecoveries || 0) + 1;
-              await push(progressCard(section('↻ Recovery Checkpoint', [
-                'Lagatar failures aaye — batch band nahi ho raha.',
-                'Route recovery ke baad NEW NUMBER se kaam jaari rahega.',
-              ].join('\n'))), stopRows());
-              await sleep(2_000, () => state.stopRequested);
-              continue;
-            }
             if (!neverStop) { requestRunEnd('circuit_breaker'); break; }
             // 🔁 Never-stop: lagatar fails = recovery checkpoint, run ka end
             // nahi. Sab lanes thoda saans lein, counters reset, phir nayi
@@ -3086,28 +2548,13 @@ export async function startAutopilot(opts = {}) {
             await waitForRouteChange(1_000);
             continue;
           }
-          // Hermes number claim karne se pehle is lane ki IP/WAF haalat
-          // tayyar karo. Route ready na ho to FIND/NEW bilkul nahi chalega.
-          if (!bypassBridgeMode && telegramMode && !(await prepareLaneRouteBeforeClaim(lane))) {
-            await waitForRouteChange(1_000);
-            continue;
-          }
-
-          // One-shot OTP rule: pichhla Hermes number kabhi pending retry
-          // se wapas nahi aayega. Har asal claim NEW NUMBER se hoga.
+          // One-shot OTP rule: pichhla number kabhi pending retry
+          // se wapas nahi aayega. Har asal claim naye number se hoga.
           const claim = await claimNextPick();
           if (claim.status === 'target') { requestRunEnd('target'); break; }
           if (claim.status === 'stopped') break;
           if (claim.status === 'waiting') {
             await sleep(claim.waitMs || 1_000, () => state.stopRequested);
-            continue;
-          }
-          if (claim.status === 'claim-retry') {
-            await push(progressCard(section('↻ Hermes Retry', [
-              'NEW NUMBER abhi nahi mila — batch band nahi ho raha.',
-              `Chhota wait ke baad dobara try hoga. ${esc(truncateUiText(claim.error || state.lastError || '', 90))}`,
-            ].join('\n'))), stopRows());
-            await sleep(claim.waitMs || 2_000, () => state.stopRequested);
             continue;
           }
           if (claim.status !== 'picked' || !claim.picked?.entry) {
@@ -3297,7 +2744,6 @@ export async function startAutopilot(opts = {}) {
       const oneShotOtpFailure = isOneShotOtpFailureResult(res);
       if (oneShotOtpFailure && res.phone) {
         otpFailedThisRun.add(res.phone);
-        if (telegramMode) telegramRejectedThisRun.add(res.phone);
         purgeQueuedPhone(res.phone);
       }
       if (outcome === 'manual_skip' && res.phone) {
@@ -3305,10 +2751,8 @@ export async function startAutopilot(opts = {}) {
         consumedThisRun.add(res.phone);
         consumedPhonesThisProcess.add(res.phone);
         state.consumedNumbers = consumedThisRun.size;
-        if (telegramMode) telegramRejectedThisRun.add(res.phone);
         purgeQueuedPhone(res.phone);
       }
-      if (telegramMode) state.telegramRejected = telegramRejectedThisRun.size;
       // Console visibility — exact failure reason (Telegram card ke alawa),
       // taaki WAF/rate-limit/verify/OTP-miss ka farq turant dikhe logs me.
       if (!res.ok) {
@@ -3407,9 +2851,7 @@ export async function startAutopilot(opts = {}) {
         const waitMs = needsCoolOff ? transientSwiggyRetryWaitMs(state.transientStrikes) : 0;
         await push(progressCard(section('↻ Temporary Error — Route Recovery', [
           `› ${res.httpStatus ? `HTTP ${res.httpStatus}` : 'Network/5xx'} temporary error — ye number <b>one-shot OTP rule</b> se khatam hai.`,
-          telegramMode
-            ? '› Route ready karke seedha NEW NUMBER aayega — isi number par dusra try nahi hoga.'
-            : '› Route recovery ke baad agla naya number aayega — isi number par dusra OTP try nahi hoga.',
+          '› Route recovery ke baad agla naya number aayega — isi number par dusra OTP try nahi hoga.',
           next
             ? `› Proxy rotate kar diya: <code>${esc(next.label)}</code> (rotation #${state.proxyRotations})`
             : `› Doosri proxy available nahi — isi IP par cool-off ke baad aage badhunga.`,
@@ -3443,9 +2885,7 @@ export async function startAutopilot(opts = {}) {
           if (next) {
             await push(progressCard(section('🔀 Rate Limit — Proxy Rotate (zero wait)', [
               `› IP ko limit lagi — nayi IP (proxy) le liya: <code>${esc(next.label)}</code>`,
-              telegramMode
-                ? '› Ye Hermes number one-shot OTP rule se khatam — agla number NEW NUMBER se aayega.'
-                : '› Ye number one-shot OTP rule se khatam — nayi IP par agla naya number aayega.',
+              '› Ye number one-shot OTP rule se khatam — nayi IP par agla naya number aayega.',
               `› Strike ${state.rateStrikes} — lane ${lane.id} nayi IP par, baaki lanes unaffected.`,
             ].join('\n'))), stopRows());
             state.consecutiveFails = 0;
@@ -3463,7 +2903,7 @@ export async function startAutopilot(opts = {}) {
           // 3 strike = ek recovery checkpoint, run ka end nahi.
           state.rateStrikes = 1;
           state.workerRecoveries = (state.workerRecoveries || 0) + 1;
-          if (!telegramMode && queuedTotal >= RATE_LIMIT_QUEUE_SAFETY_LIMIT) {
+          if (queuedTotal >= RATE_LIMIT_QUEUE_SAFETY_LIMIT) {
             if (!neverStop) { requestRunEnd('rate_limited'); break; }
             // 🔁 Never-stop: 40 rate-limit outcomes = Swiggy ki taraf se
             // global throttle. Batch khatam nahi — saari lanes thodi der
@@ -3510,7 +2950,7 @@ export async function startAutopilot(opts = {}) {
       if (outcome === 'waf_cooldown') {
         state.wafCooldowns++;
         if (state.wafCooldowns > wafCooldownLimit) {
-          if (!telegramMode && !neverStop) { requestRunEnd('waf_stuck'); break; }
+          if (!neverStop) { requestRunEnd('waf_stuck'); break; }
           // Cumulative counter run ko safalta ke baghair bhi sirf waqt
           // guzarne par maar sakta tha. Ise recovery checkpoint rakho —
           // never-stop ON me batch yahan kabhi khatam nahi hota.
@@ -3537,9 +2977,7 @@ export async function startAutopilot(opts = {}) {
         maybeRefillFreeProxies();
         await push(progressCard(section('🛡 WAF Cooling — 15s Fast Recovery', [
           `› Swiggy ki WAF abhi lane ${lane.id} ki IP ko garam bol rahi hai — sirf ~${Math.max(1, Math.round(cdMs / 1000))}s me nayi IP/token ready hogi; baaki lanes chalti rahengi.`,
-          telegramMode
-            ? '› Ye Hermes number one-shot OTP rule se khatam — batch zinda hai, agla number NEW NUMBER se aayega.'
-            : '› Ye number one-shot OTP rule se khatam — batch zinda hai, route recovery ke baad naya number aayega.',
+          '› Ye number one-shot OTP rule se khatam — batch zinda hai, route recovery ke baad naya number aayega.',
           sub('Proxies add karoge to ye wait ghat kar seconds me aa jayegi (nayi IP = turant aage).'),
         ].join('\n'))), stopRows());
         await sleep(cdMs, () => state.stopRequested);
@@ -3568,9 +3006,7 @@ export async function startAutopilot(opts = {}) {
         state.wafStrikes++;
         state.lastError = `security challenge ×${state.wafStrikes}`;
         if (res.phone && !oneShotOtpFailure) retireNumber(entry, 'security_challenge');
-        const numberRetryLine = telegramMode
-          ? 'Ye Hermes number one-shot rule se khatam — route ready karke NEW NUMBER aayega.'
-          : 'Ye number khatam — route recovery ke baad naya number aayega.';
+        const numberRetryLine = 'Ye number khatam — route recovery ke baad naya number aayega.';
         if (state.wafStrikes >= SECURITY_CHALLENGE_STOP_LIMIT) {
           if (!neverStop) {
             // Purana behaviour (never-stop OFF): same HTTP 403 across routes
@@ -3742,7 +3178,7 @@ export async function startAutopilot(opts = {}) {
           state.consecutiveFails = 0;
           lane.consecutiveFails = 0;
           if (state.proxyRotations > rotationLimit) {
-            if (!telegramMode && !neverStop) { requestRunEnd('circuit_breaker'); break; }
+            if (!neverStop) { requestRunEnd('circuit_breaker'); break; }
             // 🔁 Never-stop: rotation cap sirf checkpoint — counter reset aur
             // poori pool refresh, batch chalta rehta hai.
             state.proxyRotations = 0;
@@ -3759,16 +3195,13 @@ export async function startAutopilot(opts = {}) {
         }
       }
 
-      // Gap between numbers — per-lane/per-IP hai, global nahi. Hermes
-      // single-lane me OTP fail ke baad 6-9s ki fuzool neend speed marti
-      // thi: wahan sirf success par max 1s, baaki outcomes par zero gap.
+      // Gap between numbers — per-lane/per-IP hai, global nahi.
       if (state.fresh < target && !state.stopRequested) {
         const baseGapMs = nextNumberGapMs({
-          telegramMode,
           outcome,
           configuredGapMs: gapMs,
         });
-        const jitter = telegramMode ? 0 : Math.floor(Math.random() * 3_000);
+        const jitter = Math.floor(Math.random() * 3_000);
         if (baseGapMs + jitter > 0) {
           await sleep(baseGapMs + jitter, () => state.stopRequested);
         }
@@ -3831,7 +3264,7 @@ export async function startAutopilot(opts = {}) {
   } catch (err) {
     console.error('[Autopilot]', err?.stack || err?.message);
     state.lastError = String(err?.message || err);
-    endReason = telegramMode ? 'telegram' : 'firebase';
+    endReason = 'firebase';
     try {
       await push(section('× Autopilot Fatal Error', [
         `<blockquote>${esc(state.lastError)}</blockquote>`,
@@ -3843,7 +3276,7 @@ export async function startAutopilot(opts = {}) {
     // Run ke andar fallback source laga ho to saved ACTIVE wapas lagao —
     // agli manual/diag call user ki asal choice se hi chalni chahiye.
     // Snapshot ke poolSource* fields final summary ke liye waise hi rahenge.
-    if (!telegramMode) { try { applyActiveSource(); } catch {} }
+    try { applyActiveSource(); } catch {}
     state.activeWorkers = 0;
     state.activeNumbers = [];
     state.current = null;

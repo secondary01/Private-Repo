@@ -1,4 +1,4 @@
-// Unit tests — Gold Drop Bridge (@rajafuckbot + OTP bot join).
+// Unit tests — Gold Drop Bridge (@rajafuckbot + Firebase OTP join).
 //   node test_gold-drop-bridge.mjs
 //
 // Kya cover hota hai (network ke bina, pure helpers):
@@ -48,7 +48,7 @@ ok(goldDropBridgeButtonRole('BACK TO MENU') === 'backToMenu', 'BACK TO MENU → 
 ok(goldDropBridgeButtonRole('MY FIREBASE') === '', 'MY FIREBASE → no role');
 ok(goldDropBridgeButtonRole('ADD BULK') === '', 'ADD BULK → no role');
 ok(goldDropBridgeButtonRole('MY SOLVER KEYS') === '', 'MY SOLVER KEYS → no role');
-// Fancy/small-caps text bhi dhundhe (owner ka OTP bots wala rule).
+// Fancy/small-caps text bhi dhundhe (owner ka Firebase OTP wala rule).
 ok(goldDropBridgeButtonRole('ᴍᴀɴᴜᴀʟ claim (3x)') === 'manualClaim', 'small-caps MANUAL CLAIM → manualClaim');
 // Order matters — "CANCEL CLAIM" par sirf cancelClaim, "cancel" nahi.
 ok(goldDropBridgeButtonRole('Cancel Claim') === 'cancelClaim', 'Cancel Claim → cancelClaim (cancel se pehle)');
@@ -222,7 +222,7 @@ function makeMockGoldDropBot({ otpCodes = ['111222', '222333', '333444'] } = {})
   ok(sent.includes('/start'), 'engine: /start bheja');
   ok(sent.includes('9876543210'), 'engine: number bheja');
   ok(sent.filter((t) => /^\d{6}$/.test(t)).length === 3, 'engine: teen OTP bheje (1/2/3)');
-  ok(otpCodes.every((c) => sent.includes(c)), 'engine: OTP bot se mile codes hi bheje');
+  ok(otpCodes.every((c) => sent.includes(c)), 'engine: Firebase se mile codes hi bheje');
   _setGoldDropBridgeClientOverrideForTests(null);
 }
 
@@ -232,7 +232,7 @@ function makeMockGoldDropBot({ otpCodes = ['111222', '222333', '333444'] } = {})
   _setGoldDropBridgeClientOverrideForTests(client);
   const result = await runGoldDropManualClaim({
     phone: '9876543210',
-    otpProvider: async () => ({ code: '', error: 'OTP bot chat me code nahi mila' }),
+    otpProvider: async () => ({ code: '', error: 'Firebase inbox me code nahi mila' }),
     otpWatermark: async () => null,
     report: () => {},
     shouldAbort: () => false,
@@ -276,7 +276,7 @@ console.log('— Auto batch (number auto-fetch + 3x claims loop) —');
     target: 3,
     getNextNumber: async () => ({ phone: `987654321${n++}` }),
     runClaim: async (phone) => (phone === '9876543210'
-      ? { ok: false, reason: 'OTP bot chat me code nahi mila' }
+      ? { ok: false, reason: 'Firebase inbox me code nahi mila' }
       : { ok: true, claimsCompleted: 3, rewardsWon: 1 }),
     report: () => {},
     shouldAbort: () => false,
@@ -287,7 +287,7 @@ console.log('— Auto batch (number auto-fetch + 3x claims loop) —');
   ok(res?.ok === true, 'auto: fail hone par bhi batch complete');
 }
 
-// Invalid number from OTP bot → batch ruke, saaf error.
+// Invalid number from Firebase → batch ruke, saaf error.
 {
   const res = await runGoldDropAutoClaims({
     target: 3,

@@ -1186,10 +1186,10 @@ console.log('Swiggy temporary 5xx/network — one-shot OTP number consumed, retr
   'engine: rate-limit recovery 5s→8s (15s chhat), number queue me fasa nahi');
   ok(engine.telegramInfraRetryDecision({
     telegramMode: true, willRetry: true, phone: '9876543210', stage: 'otp_send',
-  }) === false, 'Hermes: OTP-send fail par same-number retry hamesha OFF');
+  }) === false, 'Telegram: OTP-send fail par same-number retry hamesha OFF');
   ok(engine.telegramInfraRetryDecision({
     telegramMode: true, willRetry: true, phone: '9876543210', stage: 'fresh_otp_send',
-  }) === false, 'Hermes: fresh OTP-send fail par bhi next NEW NUMBER');
+  }) === false, 'Telegram: fresh OTP-send fail par bhi next NEW NUMBER');
   ok(engine.telegramInfraRetryDecision({
     telegramMode: true, willRetry: true, phone: '9876543210', stage: 'verify',
   }) === false
@@ -1199,7 +1199,7 @@ console.log('Swiggy temporary 5xx/network — one-shot OTP number consumed, retr
     && engine.telegramInfraRetryDecision({
       telegramMode: true, willRetry: false, phone: '9876543210', stage: 'otp_send',
     }) === false,
-  'Hermes: aadha process / Firebase mode / cap khatam par current-number replay nahi');
+  'Telegram: aadha process / Firebase mode / cap khatam par current-number replay nahi');
   ok(engine.routeClaimReadiness({
     proxy: { id: 'p1', quality: 'challenged' },
     routeState: { tokenReady: true },
@@ -1230,7 +1230,7 @@ console.log('Swiggy temporary 5xx/network — one-shot OTP number consumed, retr
     && engine.nextNumberGapMs({ telegramMode: true, outcome: 'manual_skip', configuredGapMs: 6_000 }) === 0
     && engine.nextNumberGapMs({ telegramMode: true, outcome: 'ok', configuredGapMs: 6_000 }) === 1_000
     && engine.nextNumberGapMs({ telegramMode: false, outcome: 'failed', configuredGapMs: 6_000 }) === 6_000,
-    'engine: Hermes me fail/skip ke baad 6s gap nahi; success max 1s'
+    'engine: Telegram mode me fail/skip ke baad 6s gap nahi; success max 1s'
   );
   const snap = engine.getAutopilotSnapshot();
   ok(
@@ -1986,15 +1986,13 @@ console.log('🌐 free proxies auto-fetch (ProxyScrape parse/rank/probe/refresh)
 }
 
 // ---------------------------------------------------------------------------
-console.log('telegram Hermes source + Add Telegram Account primitives:');
+console.log('rich text + autopilot card + Swiggy bridge primitives:');
 {
-  const tg = await import('./telegram-otp-source.js');
   const engine = await import('./autopilot-engine.js');
   const bridge = await import('./swiggy-bridge.js');
   const store = await import('./store.js');
   const rich = await import('./rich-text.js');
 
-  tg._resetTelegramOtpSourceForTests();
 
   // Compact live UI: mono values + ek chhota flow card. Lambi pool/scan
   // diagnostics is card me wapas nahi ghusni chahiye.
@@ -2026,218 +2024,10 @@ console.log('telegram Hermes source + Add Telegram Account primitives:');
   ok(otpCard.includes('<code>9876543210</code>') && !otpCard.includes(rich.fancy('9876543210')) && !/[\u{1D7EC}-\u{1D7F5}]/u.test(otpCard), 'otpSentCard: number/OTP hamesha plain rehta hai');
   ok(rich.mono('{"phone":"9876543210"}') === '<code>{&quot;phone&quot;:&quot;9876543210&quot;}</code>', 'mono: JSON copy-paste ke liye plain rehta hai');
   ok(rich.statusCard('LIVE', ['one', '', 'two']).includes(rich.bracketHeader('LIVE')) && !rich.statusCard('LIVE', ['one', '', 'two']).includes('\n\n'), 'statusCard khali lines hata kar compact card banata hai');
-  const compactLive = engine.formatCompactAutopilotCard({
-    sourceMode: 'telegram', running: true, target: 10, fresh: 2, processed: 3, failed: 1,
-    addressAdded: 1, startedAt: Date.now() - 65_000, elapsedMs: 65_000,
-    current: { phone: '9876543210' }, activeNumbers: [{ phone: '9876543210' }],
-    telegramCurrentPhone: '9876543210', concurrency: 1,
-  }, { stageText: rich.section('🔎 OTP Wait', 'REFRESH par naya OTP dhoondh raha hoon') });
-  ok(compactLive.includes('[REFRESH]') && compactLive.includes('HERMES ONLY') && compactLive.includes('Firebase') && compactLive.includes('<code>OFF</code>'), 'compact live card: REFRESH step + Hermes-only/Firebase OFF lock saaf');
-  ok(compactLive.includes('<code>9876543210</code>') && compactLive.includes('2/10') && compactLive.includes('ADDR 1/2'), 'compact live card: current number + progress + verified address count mono me');
-  ok(!compactLive.includes('Device scan') && !compactLive.includes('Parallel lanes') && compactLive.length < 900, 'compact live card purani lambi diagnostics nahi dohrata');
-  const compactAddress = engine.formatCompactAutopilotCard({
-    sourceMode: 'telegram', running: true, target: 10, fresh: 2, processed: 3,
-    current: { phone: '9876543210' }, elapsedMs: 90_000,
-  }, { stageText: rich.section('🏠 Address Add Ho Raha Hai', 'Swiggy Add Address page par Maharashtra address save + verify ho raha hai') });
-  ok(compactAddress.includes('[ADDR]') && compactAddress.includes('Swiggy me address add ho raha hai'), 'compact live card asal Add Address step ko ADDR dikhata hai');
-  const compactFinal = engine.formatCompactAutopilotCard({
-    sourceMode: 'telegram', running: false, stopReason: 'manual', target: 10, fresh: 1,
-    processed: 2, failed: 1, addressAdded: 1, elapsedMs: 120_000,
-    freshAccounts: [{ phone: '9876543210', accountKey: 'AK1' }],
-  }, { final: true });
-  ok(hasText(compactFinal, 'BATCH KHATAM') && compactFinal.includes('Aapne STOP kiya') && compactFinal.includes('Fresh JSON chat me'), 'compact final card asal stop reason + JSON note deta hai');
-  const compactHermesClaim = engine.formatCompactAutopilotCard({
-    sourceMode: 'telegram', running: true, target: 100, fresh: 0, processed: 0,
-    elapsedMs: 12_000, telegramClaimPhase: 'clicked-new',
-    telegramLastClickedButton: '🗳 NEW NUMBER', telegramLastActionAt: Date.now(),
-    telegramScreenButtons: ['🗳 NEW NUMBER', '✅ REFRESH'],
-  }, { stageText: rich.section('📨 Hermes Number Claim', 'Hermes se new number claim ho raha hai') });
-  ok(compactHermesClaim.includes('[NEW]') && compactHermesClaim.includes('NEW NUMBER click — number card ka wait'),
-    'compact live card Hermes ka asal latest-screen click dikhata hai');
-  const recoverySnapshot = engine.getAutopilotSnapshot();
-  ok(recoverySnapshot.telegramClaimRetries === 0 && recoverySnapshot.workerRecoveries === 0
-    && recoverySnapshot.addressAdded === 0 && recoverySnapshot.addressFailed === 0, 'snapshot: claim-retry/worker-recovery/address counters maujood');
-  ok(Array.isArray(recoverySnapshot.telegramScreenButtons)
-    && recoverySnapshot.telegramLastClickedButton === ''
-    && recoverySnapshot.telegramClaimPhase === '',
-    'snapshot: Hermes latest-screen/click diagnostics fields maujood');
 
-  // Visible Hermeshu labels: FIND strict hai; SEARCH/ACTIVE ko FIND nahi
-  // samjha jayega, warna bot galat screen par ja sakta hai.
-  ok(tg.telegramButtonRole('FIND NUMBER') === 'find', 'Hermes FIND NUMBER → find');
-  ok(tg.telegramButtonRole('🔍 FIND NUMBER') === 'find', 'emoji ke saath FIND NUMBER → find');
-  ok(tg.telegramButtonRole('SEARCH NUMBER') === '', 'Hermes SEARCH NUMBER FIND nahi hai');
-  ok(tg.telegramButtonRole('ACTIVE NUMBERS') === '', 'Hermes ACTIVE NUMBERS FIND nahi hai');
-  ok(tg.telegramButtonRole('NEW NUMBER') === 'new', 'Hermes NEW NUMBER → new');
-  ok(tg.telegramButtonRole('REFRESH') === 'refresh', 'Hermes REFRESH → refresh');
 
-  const welcomeOnly = [
-    'WELCOME TO Hermes',
-    'FIND NUMBER • SEARCH NUMBER • ACTIVE NUMBERS',
-  ].join('\n');
-  ok(tg.parseTelegramNumberCard(welcomeOnly) === null, 'welcome card bina phone ke number card nahi banta');
 
-  const cardText = [
-    'YOUR NUMBER: +91 98765 43210',
-    'STATUS: ACTIVE',
-    'DEVICE: DEVICE-TEST-1',
-    'LAST SMS: [NEWSWI-GY] OTP: 123456',
-    '01/01/2026 | 10:15 AM',
-  ].join('\n');
-  const parsedCard = tg.parseTelegramNumberCard(cardText);
-  ok(parsedCard?.phone === '9876543210', 'Hermes number card se 10-digit phone parsed');
-  ok(parsedCard?.status === 'ACTIVE', 'Hermes card STATUS ACTIVE parsed');
-  ok(parsedCard?.device === 'DEVICE-TEST-1', 'Hermes card device parsed');
-  ok(parsedCard?.sender === 'NEWSWI-GY' && parsedCard?.code === '123456', 'Hermes LAST SMS sender + OTP parsed');
-  ok(tg.extractTelegramOtpFromText('SENDER: VM-SWIGGY\nYour OTP is 654321') === '654321', 'SENDER label wale Hermes text se OTP');
-  ok(tg.parseTelegramNumberCard('WELCOME TO Hermes\nNAME: RAHUL\nID: 7458637854\nFIND NUMBER') === null,
-    'welcome card ki Telegram ID ko Hermes mobile number nahi mana jata');
-
-  // Owner ka exact click rule sirf CURRENT/latest button-screen par hai:
-  // NEW NUMBER ho to NEW, warna FIND NUMBER. Purani screens stale hain.
-  const latestWelcomeOldCard = tg._selectHermesLatestScreenAction([
-    { text: 'WELCOME TO Hermes', buttons: ['FIND NUMBER', 'HELP'] },
-    { text: cardText, buttons: ['NEW NUMBER', 'REFRESH'] },
-  ]);
-  ok(latestWelcomeOldCard?.role === 'find' && latestWelcomeOldCard.screenIndex === 0,
-    'latest welcome screen par FIND hi click hoga — purane card ka NEW stale hai');
-  const latestCardOldWelcome = tg._selectHermesLatestScreenAction([
-    { text: cardText, buttons: ['NEW NUMBER', 'REFRESH'] },
-    { text: 'WELCOME TO Hermes', buttons: ['FIND NUMBER'] },
-  ]);
-  ok(latestCardOldWelcome?.role === 'new' && latestCardOldWelcome.screenIndex === 0,
-    'latest number card par NEW NUMBER ko FIND se pehle priority');
-  const latestNoClaimButton = tg._selectHermesLatestScreenAction([
-    { text: 'Hermes HELP', buttons: ['HELP', 'BACK'] },
-    { text: cardText, buttons: ['NEW NUMBER', 'REFRESH'] },
-  ]);
-  ok(latestNoClaimButton?.role === '' && latestNoClaimButton.reason === 'no-matching-button-on-latest-screen',
-    'latest screen par NEW/FIND na ho to purani screen ka button click nahi hota');
-  const buttonlessThenWelcome = tg._selectHermesLatestScreenAction([
-    { text: 'Hermes notice', buttons: [] },
-    { text: 'WELCOME TO Hermes', buttons: ['FIND NUMBER'] },
-  ]);
-  ok(buttonlessThenWelcome?.role === 'find' && buttonlessThenWelcome.screenIndex === 1,
-    'buttonless notice ke baad pehli asal button-screen hi current mani jati hai');
-  const refreshDifferentLatest = tg._selectHermesLatestScreenAction([
-    { text: 'YOUR NUMBER: +91 91234 56780', buttons: ['NEW NUMBER', 'REFRESH'] },
-    { text: cardText, buttons: ['NEW NUMBER', 'REFRESH'] },
-  ], { mode: 'refresh', phone: '9876543210' });
-  ok(refreshDifferentLatest?.role === '' && refreshDifferentLatest.reason === 'latest-screen-different-number',
-    'REFRESH stale purane card par nahi — latest different number par rukta hai');
-  const refreshMatchingLatest = tg._selectHermesLatestScreenAction([
-    { text: cardText, buttons: ['NEW NUMBER', 'REFRESH'] },
-  ], { mode: 'refresh', phone: '9876543210' });
-  ok(refreshMatchingLatest?.role === 'refresh' && refreshMatchingLatest.cardPhone === '9876543210',
-    'REFRESH sirf latest matching number card par click hota hai');
-
-  // FIND/NEW ke baad jo SABSE LAST number aaye wahi try hoga. Click se
-  // pehle wala card baseline me chhoot bhi jaye, tab bhi woh fresh nahi
-  // mana jayega; latest excluded ho to usse purana number fallback nahi.
-  const oldCardText = 'YOUR NUMBER: +91 91234 56780\nSTATUS: ACTIVE\nDEVICE: OLD-1';
-  const newCardText = 'YOUR NUMBER: +91 99887 76655\nSTATUS: ACTIVE\nDEVICE: NEW-1';
-  const freshAfterFind = tg._selectLatestFreshHermesNumberCard([
-    { id: 103, text: 'Hermes notice' },
-    { id: 102, text: newCardText },
-    { id: 99, text: oldCardText },
-  ], { afterMessageId: 100, afterSignature: '100|0|WELCOME TO Hermes' });
-  ok(freshAfterFind.status === 'fresh' && freshAfterFind.result?.card?.phone === '9988776655',
-    'FIND ke baad sabse last aaya number hi fresh mana jata hai');
-  const previousOnlyAfterFind = tg._selectLatestFreshHermesNumberCard([
-    { id: 99, text: oldCardText },
-  ], { afterMessageId: 100, afterSignature: '100|0|WELCOME TO Hermes' });
-  ok(previousOnlyAfterFind.status === 'before-click-latest' && previousOnlyAfterFind.result?.card?.phone === '9123456780',
-    'FIND click se pehle wala number baseline miss par bhi try nahi hota');
-  const baselineLatestCard = tg._selectLatestFreshHermesNumberCard([
-    { id: 102, text: newCardText },
-  ], {
-    baselineSignatures: new Set([`102|0|${newCardText}`]),
-    afterMessageId: 100,
-  });
-  ok(baselineLatestCard.status === 'baseline-latest',
-    'click se pehle baseline me li gayi latest card dobara fresh nahi banti');
-  const excludedLatestCard = tg._selectLatestFreshHermesNumberCard([
-    { id: 102, text: newCardText },
-    { id: 99, text: oldCardText },
-  ], {
-    afterMessageId: 100,
-    excludePhones: new Set(['9988776655']),
-  });
-  ok(excludedLatestCard.status === 'excluded-latest' && excludedLatestCard.result?.card?.phone === '9988776655',
-    'latest card excluded ho to usse pehla purana number fallback me try nahi hota');
-  const editedClickedCard = tg._selectLatestFreshHermesNumberCard([
-    { id: 100, text: newCardText },
-  ], {
-    afterMessageId: 100,
-    afterSignature: `100|0|${oldCardText}`,
-    afterPhone: '9123456780',
-  });
-  ok(editedClickedCard.status === 'fresh' && editedClickedCard.result?.card?.phone === '9988776655',
-    'clicked card edit hokar naya number bane to wahi latest fresh mana jata hai');
-  const editedSamePhoneCard = tg._selectLatestFreshHermesNumberCard([
-    { id: 100, text: `${oldCardText}\nLAST SMS: [AD-SWIGGY] OTP: 111111` },
-  ], {
-    afterMessageId: 100,
-    afterSignature: `100|0|${oldCardText}`,
-    afterPhone: '9123456780',
-  });
-  ok(editedSamePhoneCard.status === 'baseline-latest',
-    'clicked card par sirf SMS edit ho aur phone wahi ho to use naya number nahi mana jata');
-
-  ok(tg.normalizeTelegramLoginPhone('98765 43210') === '+919876543210', 'in-bot login: Indian 10-digit → +91');
-  ok(tg.normalizeTelegramLoginPhone('+1 202 555 0101') === '+12025550101', 'in-bot login: country-code phone preserved');
-  ok(tg.normalizeTelegramLoginPhone('12345') === '', 'in-bot login: invalid short phone reject');
-
-  const noTelegramEnv = {
-    TELEGRAM_SESSION_FILE: '/tmp/workwr-missing-telegram.session',
-    TELEGRAM_API_CREDENTIALS_FILE: '/tmp/workwr-missing-telegram-api.json',
-  };
-  const missingStatus = tg.getTelegramOtpStatus(noTelegramEnv);
-  ok(missingStatus.configured === false && missingStatus.sessionPresent === false, 'Telegram setup missing → status not configured');
-  ok(['TELEGRAM_API_ID', 'TELEGRAM_API_HASH', 'TELEGRAM_SESSION'].every((k) => missingStatus.missing.includes(k)), 'Telegram status missing keys saaf batata hai');
-  ok(tg.telegramOtpSetupHintLines(noTelegramEnv).join('\n').includes('Add Telegram Account'), 'setup hint Add Telegram Account flow batata hai');
-  ok(tg.getTelegramOtpConfig(noTelegramEnv).apiId === 0 && tg.getTelegramOtpConfig(noTelegramEnv).apiHash === '',
-    'Telegram API ID/hash ka source-code default nahi hai');
-  {
-    const fsp = await import('node:fs/promises');
-    const apiTestDir = await fsp.mkdtemp('/tmp/workwr-telegram-api-');
-    const apiEnv = {
-      TELEGRAM_API_CREDENTIALS_FILE: path.join(apiTestDir, 'telegram-api.json'),
-      TELEGRAM_SESSION_FILE: path.join(apiTestDir, 'telegram.session'),
-    };
-    const savedApi = tg.saveTelegramApiCredentials(
-      { apiId: '123456', apiHash: '0123456789abcdef0123456789abcdef' },
-      { env: apiEnv, updateProcessEnv: false },
-    );
-    const mode = (await fsp.stat(apiEnv.TELEGRAM_API_CREDENTIALS_FILE)).mode & 0o777;
-    ok(savedApi.ok && tg.getTelegramOtpConfig(apiEnv).apiId === 123456
-      && tg.getTelegramOtpConfig(apiEnv).apiCredentialsSource === 'file',
-    'custom API ID/hash private credentials file me save hokar config me load hote hain');
-    ok(mode === 0o600, 'Telegram API credentials file permissions 0600');
-    await tg.saveTelegramSessionString('unit-test-session', {
-      env: apiEnv, updateProcessEnv: false,
-    });
-    const resetApi = await tg.clearTelegramApiCredentials({ env: apiEnv, clearProcessEnv: false });
-    const afterApiReset = tg.getTelegramOtpConfig(apiEnv);
-    ok(resetApi.removedFile && afterApiReset.apiId === 0 && afterApiReset.apiHash === '',
-      'Reset API credentials saved ID/hash file ko remove karta hai');
-    ok(afterApiReset.sessionPresent, 'API credential reset Telegram session ko retain karta hai');
-    await fsp.rm(apiTestDir, { recursive: true, force: true });
-  }
-  ok(tg.resolveNumberSourceMode({ env: { NUMBER_SOURCE: 'telegram' }, telegramSetting: false }) === 'telegram', 'NUMBER_SOURCE=telegram → Telegram only');
-  ok(tg.resolveNumberSourceMode({ env: { NUMBER_SOURCE: 'firebase' }, telegramSetting: true }) === 'telegram', 'Bot Hermes ON stale NUMBER_SOURCE=firebase ko override karta hai — Hermes run me Firebase try nahi');
-  ok(tg.resolveNumberSourceMode({ env: { NUMBER_SOURCE: 'firebase' }, telegramSetting: false }) === 'firebase', 'Bot Hermes OFF ho tabhi NUMBER_SOURCE=firebase respect');
-  ok(engine.resolveAutopilotNumberSource({ sourceMode: 'telegram', env: { NUMBER_SOURCE: 'firebase' }, telegramSetting: false }) === 'telegram', 'launch par locked sourceMode=telegram stale env se upar');
-  ok(tg._isTelegramClientConnectionError(new Error('read ECONNRESET')) === true
-    && tg._isTelegramClientConnectionError(new Error('socket timeout')) === true
-    && tg._isTelegramClientConnectionError(new Error('button nahi mila')) === false, 'MTProto dead-socket/timeout errors cached client invalidate karte hain');
-  ok(tg._telegramClientLooksConnected({ connected: false }) === false
-    && tg._telegramClientLooksConnected({ _connected: false }) === false
-    && tg._telegramClientLooksConnected({ isConnected: () => true }) === true, 'MTProto cached client disconnected dikhe to reuse nahi hota');
-  ok(engine.resolveAutopilotNumberSource({ env: { NUMBER_SOURCE: 'telegram' } }) === 'telegram', 'Autopilot source resolver Telegram env');
-  ok(engine.effectiveAutopilotLanes({ sourceMode: 'telegram', requested: 10, proxyEnabled: true, enabledProxyCount: 20 }) === 1, 'ek Hermes chat → Telegram mode hamesha 1 lane');
   ok(engine.effectiveAutopilotLanes({ sourceMode: 'firebase', requested: 10, proxyEnabled: true, enabledProxyCount: 9 }) === 10, 'Firebase mode ki 10-lane behavior unchanged');
-  ok(engine.formatNumberSourceStatus({ sourceMode: 'telegram', telegramBotUsername: 'HermeshuOTPROBOT', telegramConfigured: true }).includes('@HermeshuOTPROBOT'), 'source status Hermes bot dikhata hai');
 
   // Fresh-ID email rule: first five digits + exact Rahul@gmail.com.
   ok(bridge.generateFreshSwiggyEmail('9876543210') === '98765Rahul@gmail.com', 'fresh email: 9876543210 → 98765Rahul@gmail.com');
@@ -2635,167 +2425,6 @@ console.log('manual SKIP current number — owner control + one-shot outcome:');
   );
 }
 
-// ---------------------------------------------------------------------------
-console.log('OTP bot profiles (Hermes + HardXotp) — buttons/cards/latest-screen:');
-{
-  const profiles = await import('./otp-bot-profiles.js');
-  const tg = await import('./telegram-otp-source.js');
-  const store = await import('./store.js');
-
-  ok(profiles.normalizeOtpBotProfileId('chauhan') === 'chauhan', 'profile: chauhan id');
-  ok(profiles.normalizeOtpBotProfileId('@HardXotp_Bot') === 'chauhan', 'profile: @HardXotp_Bot username se pehchana jata hai');
-  ok(profiles.normalizeOtpBotProfileId('HermeshuOTPROBOT') === 'hermes', 'profile: Hermes username se hermes');
-  ok(profiles.normalizeOtpBotProfileId('kuch-bhi') === 'hermes', 'profile: unknown → default Hermes');
-  ok(profiles.getOtpBotProfile('chauhan').username === 'HardXotp_Bot', 'profile: HardXotp username');
-
-  // Button roles
-  ok(profiles.otpBotButtonRole('GET NUMBERS 📱', 'chauhan') === 'find', 'HardXotp: GET NUMBERS = naya number (find)');
-  ok(profiles.otpBotButtonRole('NEW NUMBER ➕', 'chauhan') === 'new', 'HardXotp: NEW NUMBER = new');
-  ok(profiles.otpBotButtonRole('VIEW MESSAGES 💬', 'chauhan') === 'view', 'HardXotp: VIEW MESSAGES = messages/view');
-  ok(profiles.otpBotButtonRole('LIVE STATS 📊', 'chauhan') === '', 'HardXotp: LIVE STATS ignore');
-  ok(profiles.otpBotButtonRole('FIND DEVICE 🔍', 'chauhan') === '', 'HardXotp: FIND DEVICE ignore (FIND NUMBER nahi)');
-  ok(profiles.otpBotButtonRole('BACK', 'chauhan') === '', 'HardXotp: BACK ignore');
-  ok(profiles.otpBotButtonRole('FIND NUMBER', 'hermes') === 'find', 'Hermes: FIND NUMBER = find');
-  ok(profiles.otpBotButtonRole('NEW NUMBER', 'hermes') === 'new', 'Hermes: NEW NUMBER = new');
-  ok(profiles.otpBotButtonRole('REFRESH', 'hermes') === 'refresh', 'Hermes: REFRESH = refresh');
-  ok(profiles.otpBotButtonRole('VIEW MESSAGES', 'hermes') === '', 'Hermes: VIEW MESSAGES role nahi (purana behaviour intact)');
-
-  // Card parse (screenshot wala HardXotp card)
-  const cardText = [
-    '✅ CONNECTED SUCCESSFULLY!',
-    '🔑 FINDER KEY: CH-HK3D',
-    '📞 ASSIGNED NUMBER: 9080104284',
-    '✅ STATUS: Online',
-    '⏱ LAST SMS RECEIVED: 05:40 pm | 07-11-2026',
-    'Live SMS pulling is now active.',
-  ].join('\n');
-  const card = tg.parseTelegramNumberCard(cardText);
-  ok(card?.phone === '9080104284', 'HardXotp card: ASSIGNED NUMBER parse hua');
-  ok(/ONLINE/i.test(card?.status || ''), 'HardXotp card: STATUS Online parse hua');
-  ok(tg.parseTelegramNumberCard('🔑 FINDER KEY: CH-HK3D\nLive SMS pulling is now active.') === null, 'HardXotp welcome: finder key ko number nahi samjha');
-
-  // Latest-screen selection: welcome (GET NUMBERS) vs card (NEW NUMBER / VIEW MESSAGES)
-  const welcome = [{
-    text: 'OTP BOT BY CHAUHAN\nCHOOSE AN OPTION BELOW\nID: 6484999726',
-    buttons: ['GET NUMBERS 📱', 'LIVE STATS 📊', 'FIND DEVICE 🔍', 'BACK'],
-  }];
-  const claimWelcome = tg._selectHermesLatestScreenAction(welcome, { mode: 'claim', profileId: 'chauhan' });
-  ok(claimWelcome?.role === 'find' && claimWelcome.buttonText === 'GET NUMBERS 📱',
-    'HardXotp: latest welcome screen par GET NUMBERS click hoga');
-
-  const numberScreen = [{
-    text: cardText,
-    buttons: ['VIEW MESSAGES 💬', 'NEW NUMBER ➕', 'BACK'],
-  }];
-  const claimCard = tg._selectHermesLatestScreenAction(numberScreen, { mode: 'claim', profileId: 'chauhan' });
-  ok(claimCard?.role === 'new' && claimCard.buttonText === 'NEW NUMBER ➕',
-    'HardXotp: number card par NEW NUMBER priority (GET se pehle)');
-  const refreshCard = tg._selectHermesLatestScreenAction(numberScreen, {
-    mode: 'refresh', phone: '9080104284', profileId: 'chauhan',
-  });
-  ok(refreshCard?.role === 'view' && refreshCard.buttonText === 'VIEW MESSAGES 💬',
-    'HardXotp: OTP check par VIEW MESSAGES click hota hai');
-  const refreshOther = tg._selectHermesLatestScreenAction(numberScreen, {
-    mode: 'refresh', phone: '9999999999', profileId: 'chauhan',
-  });
-  ok(refreshOther?.role === '' && refreshOther.reason === 'latest-screen-different-number',
-    'HardXotp: dusre number ki card par VIEW MESSAGES click nahi');
-
-  // Purani (stale) screen ka button ignore — sirf latest screen chalti hai
-  // screens[0] = sabse latest (messages newest-first aate hain)
-  const staleScreens = [
-    { text: 'CONNECTED SUCCESSFULLY!\nLive SMS pulling is now active.', buttons: ['BACK'] },
-    { text: cardText, buttons: ['NEW NUMBER ➕'] },
-  ];
-  const stalePick = tg._selectHermesLatestScreenAction(staleScreens, { mode: 'claim', profileId: 'chauhan' });
-  ok(stalePick?.buttonIndex === -1 && stalePick?.reason === 'no-matching-button-on-latest-screen',
-    'HardXotp: latest screen par claim button na ho to purani screen ka NEW NUMBER click nahi');
-
-  // OTP message (HardXotp live SMS forward)
-  const otpMsg = 'NEW SMS ✅\nNUMBER: 9080104284\nSENDER: SWIGGY\nMESSAGE: 483920 is your Swiggy OTP. Do not share it with anyone.\n07-11-2026 | 05:41 pm';
-  ok(tg.extractTelegramOtpFromText(otpMsg) === '483920', 'HardXotp SMS forward se 6-digit OTP nikala');
-  ok(tg.parseTelegramOtpText(otpMsg)?.phone === '9080104284', 'HardXotp SMS message me number bhi parse hua');
-
-  // Config: profile se bot username badalta hai
-  tg.setActiveOtpBotProfile('chauhan');
-  const cfgChauhan = tg.getTelegramOtpConfig({ TELEGRAM_API_ID: '1', TELEGRAM_API_HASH: 'h', TELEGRAM_SESSION: 's' });
-  ok(cfgChauhan.botUsername === 'HardXotp_Bot', 'config: chauhan profile → @HardXotp_Bot');
-  ok(cfgChauhan.otpBotProfile === 'chauhan', 'config: profile id exposed');
-  tg.setActiveOtpBotProfile('hermes');
-  const cfgHermes = tg.getTelegramOtpConfig({ TELEGRAM_API_ID: '1', TELEGRAM_API_HASH: 'h', TELEGRAM_SESSION: 's' });
-  ok(cfgHermes.botUsername === 'HermeshuOTPROBOT', 'config: hermes profile → @HermeshuOTPROBOT');
-  ok(tg.getTelegramOtpStatus({ TELEGRAM_API_ID: '1', TELEGRAM_API_HASH: 'h', TELEGRAM_SESSION: 's' }).otpBotProfile === 'hermes',
-    'status: otpBotProfile expose hota hai');
-  tg.resetActiveOtpBotProfile();
-
-  // ---- @Hathi_otp_bot — Hermeshu jaisa hi behaviour ----
-  ok(profiles.getOtpBotProfile('hathi').username === 'Hathi_otp_bot', 'Hathi: username @Hathi_otp_bot');
-  ok(profiles.normalizeOtpBotProfileId('@Hathi_otp_bot') === 'hathi', 'Hathi: username se profile milti hai');
-  ok(profiles.normalizeOtpBotProfileId('hathi') === 'hathi', 'Hathi: id se profile milti hai');
-  ok(profiles.OTP_BOT_PROFILE_IDS.includes('hathi'), 'Hathi: profile list me shamil');
-  ok(profiles.listOtpBotProfiles().map((x) => x.id).join(',') === 'hermes,hathi,chauhan',
-    'OTP bot list order: hermes, hathi, chauhan (UI isi se banti hai)');
-  {
-    const h = profiles.getOtpBotProfile('hermes');
-    const a = profiles.getOtpBotProfile('hathi');
-    ok(a.claimPreference.join(',') === h.claimPreference.join(','), 'Hathi: claim order Hermes jaisa (NEW → FIND)');
-    ok(a.refreshRoles.join(',') === h.refreshRoles.join(','), 'Hathi: refresh roles Hermes jaise');
-    ok(a.refreshLabel === 'REFRESH', 'Hathi: OTP check REFRESH button se');
-    ok(a.ignoreRolePatterns.length === h.ignoreRolePatterns.length, 'Hathi: ignore patterns Hermes jaise');
-    for (const label of ['FIND NUMBER', 'NEW NUMBER', 'REFRESH', 'SEARCH NUMBER', 'ACTIVE NUMBERS']) {
-      ok(profiles.otpBotButtonRole(label, 'hathi') === profiles.otpBotButtonRole(label, 'hermes'),
-        `Hathi: "${label}" ka role Hermes jaisa hi hai`);
-    }
-  }
-  // Hathi card = Hermes jaisa number card
-  const hathiCard = '👤 NUMBER: 9876543210\n✅ STATUS: ACTIVE\n📱 DEVICE: CH-AB12\nLAST SMS: [SWIGGY] OTP: 123456 | 07-11-2026 | 05:41 pm';
-  const hathiParsed = tg.parseTelegramNumberCard(hathiCard);
-  ok(hathiParsed?.phone === '9876543210', 'Hathi card: NUMBER parse hua');
-  ok(tg.extractTelegramOtpFromText(hathiCard) === '123456', 'Hathi card: OTP parse hua');
-  const hathiWelcome = [{ text: 'WELCOME', buttons: ['SEARCH NUMBER', 'ACTIVE NUMBERS', 'FIND NUMBER'] }];
-  const hathiClaim = tg._selectHermesLatestScreenAction(hathiWelcome, { mode: 'claim', profileId: 'hathi' });
-  ok(hathiClaim?.role === 'find' && hathiClaim.buttonText === 'FIND NUMBER',
-    'Hathi: welcome par FIND NUMBER hi click hota hai (SEARCH/ACTIVE nahi)');
-  const hathiNumScreen = [{ text: hathiCard, buttons: ['NEW NUMBER', 'REFRESH'] }];
-  const hathiNew = tg._selectHermesLatestScreenAction(hathiNumScreen, { mode: 'claim', profileId: 'hathi' });
-  ok(hathiNew?.role === 'new' && hathiNew.buttonText === 'NEW NUMBER', 'Hathi: number card par NEW NUMBER priority');
-  const hathiRefresh = tg._selectHermesLatestScreenAction(hathiNumScreen, { mode: 'refresh', phone: '9876543210', profileId: 'hathi' });
-  ok(hathiRefresh?.role === 'refresh' && hathiRefresh.buttonText === 'REFRESH', 'Hathi: OTP check par REFRESH click');
-  tg.setActiveOtpBotProfile('hathi');
-  const cfgHathi = tg.getTelegramOtpConfig({ TELEGRAM_API_ID: '1', TELEGRAM_API_HASH: 'h', TELEGRAM_SESSION: 's' });
-  ok(cfgHathi.botUsername === 'Hathi_otp_bot' && cfgHathi.otpBotProfile === 'hathi',
-    'Hathi: config usi bot ka username deta hai');
-  tg.resetActiveOtpBotProfile();
-
-  // Settings enum
-  const bsMod = await import('./bot-settings.js');
-  ok(bsMod.getSetting('otpBotProfile') === 'hermes', 'settings: default OTP bot Hermes');
-  ok(bsMod.setSetting('otpBotProfile', 'chauhan').ok === true && bsMod.getSetting('otpBotProfile') === 'chauhan',
-    'settings: OTP bot switch save hota hai');
-  ok(bsMod.setSetting('otpBotProfile', 'random').ok === false, 'settings: galat OTP bot reject');
-  ok(bsMod.setSetting('otpBotProfile', 'hathi').ok === true && bsMod.fmtSetting('otpBotProfile') === 'Hathi',
-    'settings: Hathi bhi valid OTP bot hai');
-  ok(bsMod.setSetting('otpBotProfile', 'chauhan').ok === true && bsMod.fmtSetting('otpBotProfile') === 'HardXotp',
-    'settings: fmt label HardXotp');
-  bsMod.setSetting('otpBotProfile', 'hermes');
-  ok(typeof store.getDb === 'function', 'store available');
-
-  // Live card ka source line chune hue bot ka naam dikhata hai.
-  const engineMod = await import('./autopilot-engine.js');
-  const cardChauhan = engineMod.formatCompactAutopilotCard({
-    sourceMode: 'telegram', running: true, target: 10, fresh: 1, processed: 1,
-    current: { phone: '9080104284' }, elapsedMs: 45_000,
-    otpBotProfile: 'chauhan', otpBotLabel: 'HardXotp',
-  }, { stageText: 'OTP wait' });
-  ok(cardChauhan.includes('HARDXOTP ONLY') && cardChauhan.includes('Firebase'),
-    'compact card HardXotp mode par HARDXOTP ONLY dikhata hai');
-  const cardHermes = engineMod.formatCompactAutopilotCard({
-    sourceMode: 'telegram', running: true, target: 10, fresh: 1,
-    current: { phone: '9876543210' }, elapsedMs: 45_000,
-    otpBotProfile: 'hermes', otpBotLabel: 'Hermes',
-  }, { stageText: 'OTP wait' });
-  ok(cardHermes.includes('HERMES ONLY'), 'compact card Hermes mode par HERMES ONLY dikhata hai');
-}
 
 // ---------------------------------------------------------------------------
 console.log('START source picker + Delete All Firebase:');
@@ -2807,15 +2436,11 @@ console.log('START source picker + Delete All Firebase:');
   const freshBotSource = await fsp.readFile(new URL('./fresh-bot.js', import.meta.url), 'utf8');
   const engineSource = await fsp.readFile(new URL('./autopilot-engine.js', import.meta.url), 'utf8');
 
-  ok(freshBotSource.includes('ap_start_go_${profile.id}')
-    && freshBotSource.includes("callback_data: 'ap_start_go_firebase'")
-    && freshBotSource.includes('otpBotProfiles.OTP_BOT_PROFILE_IDS.join'),
-  'START par source picker wiring (saare OTP bots + Firebase, list se auto)');
+  ok(freshBotSource.includes("callback_data: 'ap_start_go_firebase'"),
+  'START par source picker wiring (Firebase source, list se auto)');
   ok(freshBotSource.includes("callback_data: 'ap_src_delete_all'")
     && freshBotSource.includes("bot.action('ap_src_delete_all_yes'"),
   'START/source screen par Delete All Firebase wiring');
-  ok(freshBotSource.includes('otpBot: lockedOtpBot'), 'batch start par OTP bot profile engine ko jata hai');
-  ok(engineSource.includes('setActiveOtpBotProfile(otpBotProfileId)'), 'engine start par active OTP bot set hota hai');
   ok(engineSource.includes("'firebase-cleared'"), 'engine delete-all ko saaf stop reason deta hai');
 
   // Puraani state bachao — delete-all test ke baad wapas restore karenge.
@@ -3198,15 +2823,9 @@ console.log('Telegram accounts: health classify + multi-account roster:');
   ok(rosterMod.isHealthy(0) && rosterMod.rosterSummary(accounts).accounts[0].me === '@spare1',
     'roster: healthy mark + me label');
 
-  // ---- wiring in otp-source / bot / cli ----
-  const otpSrc = await fsp.readFile(new URL('./telegram-otp-source.js', import.meta.url), 'utf8');
+  // ---- wiring in bot / cli ----
   const fbSrc2 = await fsp.readFile(new URL('./fresh-bot.js', import.meta.url), 'utf8');
   const pkg = JSON.parse(await fsp.readFile(new URL('./package.json', import.meta.url), 'utf8'));
-  ok(otpSrc.includes("import * as roster from './telegram-account-roster.js'"),
-    'wiring: otp-source roster use karta hai');
-  ok(otpSrc.includes('claimNumberWithActiveAccount'), 'wiring: claim par account pin hota hai');
-  ok(otpSrc.includes('resetClientForSlotSwitch'), 'wiring: account badalne par client band hota hai');
-  ok(otpSrc.includes('auditTelegramAccounts'), 'wiring: audit function exported');
   ok(fbSrc2.includes('TELEGRAM_SESSION, _2, _3, _4'), '/diag: multi-account ka hint');
   ok(fbSrc2.includes('Last account error'), '/diag: account error code + fix dikhta hai');
   ok(pkg.scripts['telegram:audit'] === 'node scratch/telegram-audit.mjs',
@@ -3430,30 +3049,17 @@ Thanks`)),
     'worldbot: number prompt detect');
   // Asli bot ka lamba naam-prompt (owner ke log se) — pehle 12-word limit ki
   // wajah se miss hota tha, isliye naya account banne par naam hi nahi jata tha.
-  // 🔄 OTP Sent ke baad OTP bot me HAR SECOND refresh (owner rule) + text fallback.
-  const profilesLocal = await import('./otp-bot-profiles.js');
-  ok(profilesLocal.getOtpBotProfile('hermes').refreshText === 'Refresh'
-    && profilesLocal.getOtpBotProfile('hathi').refreshText === 'Refresh'
-    && profilesLocal.getOtpBotProfile('chauhan').refreshText === 'View Messages',
-  'otp bot: refresh ka text fallback set hai (Hermes/Hathi/HardXotp)');
-  const tgRefreshSrc = await fsp.readFile(new URL('./telegram-otp-source.js', import.meta.url), 'utf8');
-  ok(tgRefreshSrc.includes('async function refreshHermesChatUnlocked')
-    && tgRefreshSrc.includes('fetchIncomingUnlocked(12)')
-    && tgRefreshSrc.includes('lastClickedButton = `${text} (text)`'),
-  'otp bot refresh: 12 screens tak button dhoondhta hai, na mile to text bhejta hai');
-  ok(tgRefreshSrc.includes('|| 1_000)') && tgRefreshSrc.includes('refreshAttempts += 1'),
-  'otp bot refresh: default har 1 second + attempt counter');
   const pipelineRefreshSrc = await fsp.readFile(new URL('./number-pipeline.js', import.meta.url), 'utf8');
   const pipelineName = pipelineRefreshSrc;
   ok(pipelineRefreshSrc.includes('SWIGGY_OTP_REFRESH_MS') && pipelineRefreshSrc.includes('|| 1_000'),
   'worldbot: OTP refresh world-bot flow me 1s (env se override)');
-  ok(pipelineRefreshSrc.includes('captureTelegramOtpWatermark')
+  ok(pipelineRefreshSrc.includes('snapshotSeenOtpState')
     && pipelineRefreshSrc.includes('const makeOtpWatermark = () => async () =>')
-    // loginOnce() + deleteOnce() dono me watermark (pehle 3 call sites the;
-    // Task U me shared helpers ban gaye) — dono raste covered hain.
+    // loginOnce() + deleteOnce() dono me watermark (Firebase inbox snapshot;
+    // pehle 3 call sites the, Task U me shared helpers ban gaye) — dono raste covered hain.
     && (pipelineRefreshSrc.match(/otpWatermark: makeOtpWatermark\(\)/g) || []).length >= 2
     && pipelineRefreshSrc.includes('ctx?.watermark'),
-  'worldbot: login + delete + fresh login teeno OTP rounds ko watermark milta hai');
+  'worldbot: login + delete + fresh login teeno OTP rounds ko Firebase watermark milta hai');
   const wbFlowSrc = await fsp.readFile(new URL('./swiggy-world-bot.js', import.meta.url), 'utf8');
   ok(wbFlowSrc.includes('click ne screen badal di') && wbFlowSrc.includes('doosra variant mat bhejo'),
   'worldbot: click ne screen badli to text/variant dobara nahi bhejta (OTP Login do baar nahi)');
@@ -3684,10 +3290,6 @@ Thanks`)),
     'flood: probe bhi late → number ledger me skipped nahi (agle round wahi number)');
   ok(wbFlowSrc.includes('let floodExtraMs = 0') && wbFlowSrc.includes('floodExtraMs = Math.min(60_000'),
     'flood: "OTP Sent" ke 20s budget me flood ka waqt add hota hai');
-  const tgFloodSrc = await fsp.readFile(new URL('./telegram-otp-source.js', import.meta.url), 'utf8');
-  ok(tgFloodSrc.includes('let currentRefreshMs = refreshMs') && tgFloodSrc.includes('OTP refresh dheema')
-    && tgFloodSrc.includes('currentRefreshMs = Math.min(5_000'),
-  'flood: OTP bot refresh dheema hota hai jab Telegram throttle kare');
   ok(wbFlowSrc.includes('const inbound = list.filter((m) => !m?.out);')
     && wbFlowSrc.includes('return findRoleOnScreens(pool, role) || findRoleOnScreens(list.slice(0, 2), role);'),
   'flood: apne bheje message (/start) ko "latest screen" nahi maanta (blank screen fix)');
@@ -3792,48 +3394,6 @@ Thanks`)),
   }).catch((e) => ({ error: String(e?.message || e) }));
   ok(extHit?.ok === true, 'flood: deadline extension — flood ke baad ka jawab budget ke andar mila');
 
-  // 🎯 "OTP aaya hi nahi" ki asli wajah — window 12 se bahar, jaldi aaya code
-  // "purana" gina jata tha, aur "123 456" jaisa code parse hi nahi hota tha.
-  const tgMod = await import('./telegram-otp-source.js');
-  ok(tgMod.telegramOtpScanLimit({}) === 30
-    && tgMod.telegramOtpScanLimit({ SWIGGY_OTP_SCAN_LIMIT: '50' }) === 50
-    && tgMod.telegramOtpScanLimit({ SWIGGY_OTP_SCAN_LIMIT: '3' }) === 12
-    && tgMod.telegramOtpScanLimit({ SWIGGY_OTP_SCAN_LIMIT: '500' }) === 60,
-  'otp scan: window 30 default (12–60 clamp) — refresh se card bahar nahi jata');
-  ok(typeof tgMod.captureTelegramOtpWatermark === 'function',
-    'otp: watermark (number bhejne se pehle ka state) maujood');
-  ok(tgMod.extractLooseOtpCode('Your Swiggy OTP is 123 456') === '123456'
-    && tgMod.extractLooseOtpCode('OTP: 987654') === '987654'
-    && tgMod.extractLooseOtpCode('code - 4567') === '4567',
-  'otp parse: spaced / labeled code bhi milta hai');
-  ok(tgMod.extractLooseOtpCode('Number: 9876543210 Status ACTIVE') === ''
-    && tgMod.extractLooseOtpCode('no digits here') === ''
-    && tgMod.extractLooseOtpCode('Date 08/11/2026 | 22:15 OTP abhi nahi aaya') === '',
-  'otp parse: phone number / date ko galti se OTP nahi samajhta');
-  const looseMsg = tgMod.parseTelegramOtpMessage('9876543210', { text: 'Your Swiggy OTP is 123 456' });
-  ok(looseMsg?.code === '123456' && looseMsg.via === 'loose',
-    'otp parse: message se loose code (via: loose)');
-  // Watermark ke baad aaya/edited code = naya; purana code dobara nahi.
-  const markTs = Date.now() - 2_000;
-  ok(tgMod._otpCandidateIsNewForTests(
-    { parsed: { code: '222222', signature: 'x' }, idKey: 'k-new', ts: Date.now() },
-    { afterMs: markTs, codes: ['111111'], ids: [] }) === true,
-  'otp: number bhejne ke baad aaya code naya maana jata hai (jaldi aaya OTP miss nahi)');
-  ok(tgMod._otpCandidateIsNewForTests(
-    { parsed: { code: '111111', signature: 'x' }, idKey: 'k-old', ts: markTs - 60_000 },
-    { afterMs: markTs, codes: ['111111'], ids: [] }) === false,
-  'otp: purana code watermark ke baad bhi accept nahi hota');
-  ok(tgMod._otpCandidateIsNewForTests(
-    { parsed: { code: '111111', signature: 'x' }, idKey: 'k-edit', ts: Date.now() },
-    { afterMs: markTs, codes: ['111111'], ids: [] }) === true,
-  'otp: card EDIT hokar aaya same code bhi naya data hai (edit detect)');
-  ok(tgRefreshSrc.includes('SWIGGY_OTP_SCAN_LIMIT')
-    && tgRefreshSrc.includes('trackedOtpMessageIds')
-    && tgRefreshSrc.includes('client.getMessages(entity, { ids'),
-  'otp scan: window se bahar gaya card id se seedha padha jata hai');
-  ok(tgRefreshSrc.includes('captureTelegramOtpWatermark')
-    && tgRefreshSrc.includes('baseline.afterMs'),
-  'otp scan: watermark ke baad ka code hi naya (afterMs rule)');
   ok(wb.worldBotPromptKind('🆕 New Account Detected!\n\nTell us the name to set on your Swiggy account.') === 'askName',
     'worldbot: asli lamba "New Account Detected… name" prompt detect hota hai');
   ok(wb.worldBotPromptKind('Login JSON\nTap Copy on the code block below\n{"name":"x","mobile":"9"}') === 'loginJson',
@@ -4864,10 +4424,9 @@ Thanks`)),
     'worldbot: default engine direct (owner jab chahe World Bot chune)');
 
   // -------------------------------------------------------------------------
-  // 🌍 MULTI-BOT POOL + START ke 3 source buttons
+  // 🌍 MULTI-BOT POOL + START ka source button
   // Owner: "SAARE BOT SAME HAI" — error aaye tab hi next bot, bina error ke
-  // switch allowed nahi. START par 3 buttons: Hermeshu+SwiggyByWorld,
-  // Hathi wala bot, Swiggy by World.
+  // switch allowed nahi. START par source button: Swiggy by World.
   // -------------------------------------------------------------------------
   const pool = wb.listWorldBotUsernames({ SWIGGY_WORLD_BOT_USERNAMES: '' });
   ok(pool.length === 6 && pool[0] === 'SwiggyByworldBot' && pool[5] === 'SwiggyByworld5Bot',
@@ -4982,8 +4541,7 @@ Thanks`)),
   ok(wbSrc.includes('verifyBudget') && wbSrc.includes('OTP dobara nahi bhejunga')
     && wbSrc.includes('latestKind === \'otpFail\''),
   'worldbot: OTP ke baad jawab aane tak wait (6s nahi) aur duplicate OTP nahi');
-  ok(wbSrc.includes('OTP source (Hermes/Firebase) me is number ka code hi nahi aaya')
-    && wbSrc.includes("code: 'OTP_SOURCE_EMPTY'"),
+  ok(wbSrc.includes("code: 'OTP_SOURCE_EMPTY'"),
   'worldbot: OTP source khali ho to saaf reason (bot ne type nahi kiya kyunki code hi nahi tha)');
   ok(/failed_otp_miss[\s\S]{0,400}switchBot: false/.test(pipelineSrc),
     'worldbot: OTP miss par pipeline bot switch nahi karti');
@@ -4996,70 +4554,33 @@ Thanks`)),
   'worldbot failover: success par wahi bot, error par next bot');
   ok(pipelineSrc.includes('World Bot Switch'),
     'worldbot failover: UI par switch ka saaf message');
-  ok(pipelineSrc.includes('waitForTelegramOtpCode(phone, {'),
-    'worldbot failover: Hermes/Hathi number par OTP wahin se aata hai');
-  ok(pipelineSrc.includes("telegramMode\n        ? '→ Number + OTP OTP-bot chat se"),
-    'worldbot failover: login card source ke hisaab se');
 
-  // --- START ke source buttons: OTP bot + Chromium / OTP bot + Swiggy World ---
+  // --- START ke source buttons: Firebase + Swiggy World / Toing Pro ---
   const presets = await import('./start-source-presets.js');
-  ok(presets.START_SOURCE_PRESET_IDS.includes('otp_chromium') && presets.START_SOURCE_PRESET_IDS.includes('toing_pro'),
-    'START: options me toing_pro, OTP bot + Chromium aur OTP bot + Swiggy World');
-  ok(presets.getStartSourcePreset('otp_chromium')?.label === '🧩 OTP BOT + CHROMIUM'
-    && presets.getStartSourcePreset('otp_world')?.label === '🌍 OTP BOT + SWIGGY WORLD',
-  'START: owner wale naam — OTP BOT + CHROMIUM / OTP BOT + SWIGGY WORLD');
-  {
-    const chromium = presets.startSourcePresetSettings(presets.getStartSourcePreset('otp_chromium'));
-    const world = presets.startSourcePresetSettings(presets.getStartSourcePreset('otp_world'));
-    ok(chromium.telegramOtpMode === true && chromium.accountEngine === 'direct'
-      && !('otpBotProfile' in chromium),
-    'START: OTP bot + Chromium — number/OTP OTP bot se, account Chromium (direct) se, OTP bot wahi');
-    ok(world.telegramOtpMode === true && world.accountEngine === 'worldbot'
-      && !('otpBotProfile' in world),
-    'START: OTP bot + Swiggy World — number/OTP OTP bot se, account World Bot se');
-  }
-  ok(presets.getStartSourcePreset('otp_chromium')?.sourceMode === 'telegram'
-    && presets.getStartSourcePreset('otp_world')?.sourceMode === 'telegram',
-  'START: dono options me number source OTP bot (telegram) hi hai');
-  ok(presets.getStartSourcePreset('hathi')?.accountEngine === 'worldbot'
-    && presets.getStartSourcePreset('hathi')?.otpBotProfile === 'hathi',
-  'START: HATHI WALA BOT = hathi OTP + world bot (Swiggy by World)');
+  ok(presets.START_SOURCE_PRESET_IDS.includes('toing_pro'),
+    'START: options me toing_pro');
   ok(presets.getStartSourcePreset('world')?.sourceMode === 'firebase'
     && presets.getStartSourcePreset('world')?.accountEngine === 'worldbot',
   'START: SWIGGY BY WORLD = Firebase numbers + world bot');
   ok(presets.startSourcePresetSettings(presets.getStartSourcePreset('world')).telegramOtpMode === false,
     'START: SWIGGY BY WORLD par Firebase mode on');
-  ok(presets.isStartSourcePresetId('hermes_world')
-    && presets.canonicalStartSourcePresetId('hermes_world') === 'otp_world'
-    && presets.getStartSourcePreset('hermes_world')?.accountEngine === 'worldbot',
-  'START: purana HERMESHU + SWIGGYBYWORLD button bhi kaam karta hai (alias)');
   ok(presets.isStartSourcePresetId('toing_pro')
-    && presets.getStartSourcePreset('toing_pro')?.accountEngine === 'toing_pro'
-    && presets.getStartSourcePreset('toing_hermes')?.otpBotProfile === 'hermes'
-    && presets.getStartSourcePreset('toing_hathi')?.otpBotProfile === 'hathi',
-  'START: TOING PRO preset maujood aur Hathi/Hermes profile sahi');
-  ok(autoResumeSrc.includes("presetRow('otp_chromium')")
-    && autoResumeSrc.includes("presetRow('otp_world')")
-    && autoResumeSrc.includes("presetRow('hathi')")
-    && autoResumeSrc.includes("presetRow('world')"),
-  'START: dono naye options picker par maujood (purane bhi)');
-  ok(autoResumeSrc.includes("callback_data: 'ap_engine_chromium'")
-    && autoResumeSrc.includes("callback_data: 'ap_engine_worldbot'")
-    && autoResumeSrc.includes('applyAccountEngineChoice(ctx, \'direct\')')
-    && autoResumeSrc.includes('applyAccountEngineChoice(ctx, \'worldbot\')'),
-  'Settings: OTP bot + Chromium / OTP bot + Swiggy World — do buttons, dono set karte hain');
+    && presets.getStartSourcePreset('toing_pro')?.accountEngine === 'toing_pro',
+  'START: TOING PRO preset maujood');
+  ok(autoResumeSrc.includes("presetRow('world')"),
+  'START: SWIGGY BY WORLD option picker par maujood');
   ok(autoResumeSrc.includes("telegramOtpMode: true,\n    accountEngine: 'direct'") === false
     || (await fsp.readFile(new URL('./start-source-presets.js', import.meta.url), 'utf8')).includes("accountEngine: 'direct'"),
   'START: Chromium option ka engine direct hai');
   ok(autoResumeSrc.includes('startSourcePresetSettings(preset)'),
-    'START: preset dabate hi settings lock (engine + OTP bot)');
+    'START: preset dabate hi settings lock (engine + Firebase)');
   ok(autoResumeSrc.includes("accountEngine: ['worldbot', 'toing_pro', 'zepto_pro', 'swiggy_pro', 'blinkit_pro'].includes(bs.getSetting('accountEngine')) ? bs.getSetting('accountEngine') : 'direct'")
     || autoResumeSrc.includes("accountEngine: bs.getSetting('accountEngine') === 'worldbot' ? 'worldbot' : (bs.getSetting('accountEngine') === 'toing_pro' ? 'toing_pro' : 'direct')"),
     'START: engine choice batch ke saath lock hota hai (current engine variants included)');
 
-  // World bot mode me Hermes source allowed hai (combined preset).
+  // World bot mode me Firebase source allowed hai (combined preset).
   ok(src.includes("resolvedSourceMode === 'firebase' ? 'firebase' : 'telegram'"),
-    'worldbot: combined preset me Hermes number-source allowed');
+    'worldbot: combined preset me Firebase number-source allowed');
 
   // -------------------------------------------------------------------------
   // ⌨️ CLICK-OR-TYPE + 🛡️ mistake-proofing
@@ -5112,28 +4633,6 @@ Thanks`)),
   ok(wb.shouldReissueWorldOtp('number_blocked') === false,
     'blocked: number_blocked par wahi number dobara nahi (skip)');
 
-  // 🔒 DEADLOCK FIX: world-bot login lock ke ANDAR hi OTP fetch hota hai
-  // (snapshotTelegramOtpState / waitForTelegramOtpCode bhi wahi lock maangte
-  // hain). Lock re-entrant na ho to OTP fetch kabhi shuru hi nahi hota tha —
-  // isliye number aata tha par OTP type nahi hota tha.
-  const tgLock = await import('./telegram-otp-source.js');
-  const nested = await Promise.race([
-    tgLock._withTelegramLockForTests(async () => tgLock._withTelegramLockForTests(async () => 'ok')),
-    new Promise((resolve) => setTimeout(() => resolve('DEADLOCK'), 3_000)),
-  ]);
-  ok(nested === 'ok', 'telegram lock re-entrant hai — world-bot ke andar OTP fetch deadlock nahi hota');
-  let lockActive = 0;
-  let lockMax = 0;
-  await Promise.all([1, 2, 3].map(() => tgLock._withTelegramLockForTests(async () => {
-    lockActive += 1;
-    lockMax = Math.max(lockMax, lockActive);
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    lockActive -= 1;
-  })));
-  ok(lockMax === 1, 'telegram lock ab bhi parallel calls ko serialize karta hai (ek session)');
-  const tgLockSrc = await fsp.readFile(new URL('./telegram-otp-source.js', import.meta.url), 'utf8');
-  ok(tgLockSrc.includes('telegramLockCtx') && tgLockSrc.includes('TELEGRAM_LOCK_TOKEN'),
-    'telegram lock: AsyncLocalStorage based re-entrancy');
   ok(wbSrc.includes('OTP_FETCH_HANG') && wbSrc.includes('OTP fetch shuru'),
     'worldbot: OTP fetch ka watchdog + log (chup-chaap atkega nahi)');
   ok(wb.worldButtonTypeVariants('🤵 Order Hub')[1] === 'Order Hub',
@@ -5349,26 +4848,26 @@ Thanks`)),
   ok(wbPipelineSrc.includes('WORLD_BOT_DEFAULT_NAME || swiggyNameFromPhone(phone)'),
     'pipeline: World Bot ko pehle default naam Sudhani Kumar milta hai');
   const wbCard = wbEngine.formatCompactAutopilotCard({
-    accountEngine: 'worldbot', sourceMode: 'telegram', running: true, target: 10,
-    fresh: 1, processed: 1, proxyMode: 'direct', concurrency: 1, otpBotLabel: 'Hermes',
+    accountEngine: 'worldbot', sourceMode: 'firebase', running: true, target: 10,
+    fresh: 1, processed: 1, proxyMode: 'direct', concurrency: 1, otpSourceLabel: 'Firebase',
   }, { stageText: 'WAF token solve ho raha hai — route ready' });
   ok(!/waf|route|proxy|direct ip/i.test(wbCard),
     'card: World Bot mode me WAF/route/proxy ka ek lafz bhi nahi');
   ok(wbCard.includes('NAME') && wbCard.includes('JSON') && wbCard.includes('FILE') && wbCard.includes('LOGOUT'),
     'card: World Bot flow number → OTP → naam → JSON → file → logout dikhata hai');
   ok(!/waf|route|proxy|direct ip/i.test(wbEngine.formatCompactAutopilotCard({
-    accountEngine: 'worldbot', sourceMode: 'telegram', running: true, target: 5, fresh: 0,
-    otpBotLabel: 'Hermes', stopReason: 'waf_stuck', proxyMode: 'direct',
+    accountEngine: 'worldbot', sourceMode: 'firebase', running: true, target: 5, fresh: 0,
+    otpSourceLabel: 'Firebase', stopReason: 'waf_stuck', proxyMode: 'direct',
   }, { stageText: 'Security Challenge — Proxy Rotate', final: true })),
   'card: World Bot ke final card par WAF/route ka naam nahi (stop reason bhi saaf)');
   // 👤 World Bot ke kharab run par card seedha doosra rasta dikhata hai.
   const wbFailCard = wbEngine.formatCompactAutopilotCard({
-    accountEngine: 'worldbot', sourceMode: 'telegram', running: false, final: true,
-    target: 10, fresh: 0, failed: 2, stopReason: 'circuit_breaker', otpBotLabel: 'Hermes',
+    accountEngine: 'worldbot', sourceMode: 'firebase', running: false, final: true,
+    target: 10, fresh: 0, failed: 2, stopReason: 'circuit_breaker', otpSourceLabel: 'Firebase',
   }, { stageText: '', final: true });
-  ok(/OTP bot \+ Chromium/.test(wbFailCard) && !/waf|route/i.test(wbFailCard),
-    'card: World Bot fail hone par "Settings → OTP bot + Chromium" ka rasta dikhta hai');
-  ok(!/OTP bot \+ Chromium/.test(wbEngine.formatCompactAutopilotCard({
+  ok(/Chromium mode chuno/.test(wbFailCard) && /Firebase pool/.test(wbFailCard) && !/waf|route/i.test(wbFailCard),
+    'card: World Bot fail hone par "Settings → Chromium mode" ka rasta dikhta hai');
+  ok(!/Chromium mode chuno/.test(wbEngine.formatCompactAutopilotCard({
     accountEngine: 'direct', sourceMode: 'firebase', running: false, final: true,
     target: 10, fresh: 2, failed: 0, stopReason: 'target',
   }, { stageText: '', final: true })),
@@ -5384,279 +4883,12 @@ Thanks`)),
     'text: "koi proxy/WAF nahi" jaisi koi line user ko nahi dikhti');
 }
 
+
 // ---------------------------------------------------------------------------
-console.log('🎓 CUSTOM BOT TRAINING (owner ka apna bot add + train):');
+console.log('⚡ Blinkit Pro — wiring (Zepto/Swiggy Pro ki tarah):');
 {
-  const customBots = await import('./custom-bots.js');
-  const customRunner = await import('./custom-bot-runner.js');
-  const profiles = await import('./otp-bot-profiles.js');
-  const bsMod = await import('./bot-settings.js');
   const fsp = await import('node:fs/promises');
-
-  // 🧹 Clean slate — test-data me purane custom bots ho to pehle saaf karo.
-  for (const stale of customBots.listCustomBots()) customBots.deleteCustomBot(stale.id);
-
-  // ---- Validation ----
-  ok(customBots.createCustomBot({ name: '', username: 'x' }).ok === false, 'custom bot: galat username reject');
-  ok(customBots.createCustomBot({ name: '', username: '@bad handle!' }).ok === false, 'custom bot: space wala username reject');
-  const created = customBots.createCustomBot({ name: 'TestBot', username: 'TestOtpBot99' });
-  ok(created.ok && created.bot.id.startsWith('custom_'), 'custom bot: valid username se create');
-  ok(created.bot.name === 'TestBot' && created.bot.username === 'TestOtpBot99', 'custom bot: name/username save');
-  const dup = customBots.createCustomBot({ name: 'Dup', username: 'testotpbot99' });
-  ok(!dup.ok, 'custom bot: duplicate username (case-insensitive) reject');
-  const noName = customBots.createCustomBot({ name: '', username: 'SecondBot55', emoji: '📨' });
-  ok(noName.ok && noName.bot.name === '@SecondBot55', 'custom bot: blank naam = @username');
-  customBots.deleteCustomBot(noName.bot.id);
-
-  const botId = created.bot.id;
-
-  // ---- Steps CRUD ----
-  customBots.clearRoutine(botId, 'claim');
-  const added = customBots.addStep(botId, 'claim', { kind: 'send_text', text: '/start' });
-  ok(added.ok && added.routine.length === 1, 'custom steps: send_text add');
-  ok(customBots.addStep(botId, 'claim', { kind: 'click_button', match: 'NEW NUMBER' }).ok, 'custom steps: click_button add');
-  ok(customBots.addStep(botId, 'claim', { kind: 'expect_number' }).ok, 'custom steps: expect_number add');
-  const waitAdd = customBots.addStep(botId, 'claim', { kind: 'wait', ms: 999999 });
-  ok(waitAdd.ok && waitAdd.routine.at(-1).ms === 30000, 'custom steps: wait clamp 30000');
-  ok(customBots.addStep(botId, 'claim', { kind: 'galat_kind' }).ok === false, 'custom steps: unknown kind reject');
-  ok(customBots.addStep(botId, 'claim', { kind: 'send_text', text: '' }).ok === false, 'custom steps: blank text reject');
-  ok(customBots.routineSteps(botId, 'claim').length === 4, 'custom steps: 4 steps saved');
-
-  // Order badlo
-  const stepsAll = customBots.routineSteps(botId, 'claim');
-  const moved = customBots.moveStep(botId, 'claim', stepsAll[0].id, 1);
-  ok(moved.ok && moved.routine[1]?.id === stepsAll[0].id, 'custom steps: order upar/neeche');
-  const waitStep = customBots.routineSteps(botId, 'claim').find((s) => s.kind === 'wait');
-  customBots.removeStep(botId, 'claim', waitStep.id);
-  ok(customBots.routineSteps(botId, 'claim').length === 3, 'custom steps: delete');
-
-  // Condition / fail-mode / click-fallback update
-  const afterMove = customBots.routineSteps(botId, 'claim');
-  const clickStep = afterMove.find((s) => s.kind === 'click_button');
-  const cond = customBots.updateStep(botId, 'claim', clickStep.id, { when: { match: 'OTP Sent' }, onFail: 'continue', typeIfMissing: true, typeText: 'New Number' });
-  ok(cond.ok, 'custom steps: updateStep ok');
-  const clickAfter = customBots.routineSteps(botId, 'claim').find((s) => s.id === clickStep.id);
-  ok(clickAfter.when?.match === 'OTP Sent' && clickAfter.onFail === 'continue' && clickAfter.typeText === 'New Number',
-    'custom steps: condition + fail-mode + typeText update');
-  customBots.updateStep(botId, 'claim', clickStep.id, { when: null });
-  ok(customBots.routineSteps(botId, 'claim').find((s) => s.id === clickStep.id).when === null, 'custom steps: condition clear');
-
-  // Max cap 12
-  for (let i = 0; i < 20; i++) customBots.addStep(botId, 'refresh', { kind: 'wait', ms: 100 });
-  ok(customBots.routineSteps(botId, 'refresh').length === customBots.MAX_STEPS_PER_ROUTINE, 'custom steps: 12 max cap');
-  customBots.clearRoutine(botId, 'refresh');
-  ok(customBots.routineSteps(botId, 'refresh').length === 0, 'custom steps: clear');
-
-  // ---- Built-in templates (ab tak ki coding = buttons) ----
-  const hermesClaim = customBots.builtinTemplateSteps('claim', 'hermes');
-  ok(hermesClaim.map((s) => s.kind).join(',') === 'click_button,click_button,expect_number', 'template hermes claim: kinds');
-  ok(hermesClaim[0].match === 'NEW NUMBER' && hermesClaim[1].match === 'FIND NUMBER', 'template hermes claim: NEW → FIND order');
-  const chauhanRefresh = customBots.builtinTemplateSteps('refresh', 'chauhan');
-  ok(chauhanRefresh[0].match === 'VIEW MESSAGES' && chauhanRefresh[0].typeIfMissing === true && chauhanRefresh[0].typeText === 'View Messages',
-    'template chauhan refresh: VIEW MESSAGES + type fallback');
-  const hermesRefresh = customBots.builtinTemplateSteps('refresh', 'hathi');
-  ok(hermesRefresh[0].match === 'REFRESH' && hermesRefresh[0].typeText === 'Refresh', 'template hathi refresh: REFRESH + type fallback');
-  const applied = customBots.applyBuiltinTemplate(botId, 'refresh', 'chauhan');
-  ok(applied.ok && applied.routine[0]?.match === 'VIEW MESSAGES', 'template apply: refresh replace');
-  customBots.applyBuiltinTemplate(botId, 'claim', 'hermes');
-  ok(customBots.routineSteps(botId, 'claim')[0]?.match === 'NEW NUMBER', 'template apply: claim replace');
-
-  // ---- describeStep / profile bridge ----
-  ok(customBots.describeStep({ kind: 'send_text', text: '/start' }).includes('/start'), 'describeStep: send_text');
-  const profile = customBots.customBotToProfile(customBots.getCustomBot(botId));
-  ok(profile.id === botId && profile.username === 'TestOtpBot99' && profile.custom === true, 'profile bridge: id/username/custom');
-  const liveProfile = profiles.getOtpBotProfile(botId);
-  ok(liveProfile?.username === 'TestOtpBot99', 'otp-bot-profiles: custom id resolve hota hai (provider)');
-  ok(profiles.getOtpBotProfile('@testotpbot99')?.id === botId, 'otp-bot-profiles: username se bhi resolve');
-  ok(profiles.isOtpBotProfileId(botId) === true, 'otp-bot-profiles: isOtpBotProfileId(custom) true');
-  ok(profiles.normalizeOtpBotProfileId(botId) === botId, 'otp-bot-profiles: normalize(custom id) intact');
-  ok(profiles.normalizeOtpBotProfileId('@TestOtpBot99') === botId, 'otp-bot-profiles: normalize(@username) → id');
-  ok(profiles.listOtpBotProfiles().some((p) => p.id === botId), 'otp-bot-profiles: list me custom bot shamil');
-  ok(profiles.otpBotCardLabels(botId)?.phone?.length > 0, 'otp-bot-profiles: card labels custom ke liye bhi');
-
-  // ---- bot-settings: custom id accepted, bogus rejected ----
-  ok(bsMod.setSetting('otpBotProfile', botId).ok === true, 'settings: custom trained bot id accept');
-  ok(bsMod.getSetting('otpBotProfile') === botId, 'settings: custom id save + read');
-  ok(String(bsMod.fmtSetting('otpBotProfile')).includes('TestBot'), 'settings: fmtSetting custom naam dikhata hai');
-  ok(bsMod.setSetting('otpBotProfile', 'custom_aaaaaaaaaa').ok === false, 'settings: non-existent custom id reject');
-  bsMod.setSetting('otpBotProfile', 'hermes');
-  ok(bsMod.getSetting('otpBotProfile') === 'hermes', 'settings: hermes wapas');
-
-  // ---- Runner: matchCustomText ----
-  ok(customRunner.matchCustomText('OTP Sent ✅', 'otp sent') === true, 'match: substring case-insensitive');
-  ok(customRunner.matchCustomText('𝗢𝗧𝗣 𝗦𝗲𝗻𝘁', 'otp sent') === true, 'match: small-caps se bhi');
-  ok(customRunner.matchCustomText('Welcome back', 'otp sent') === false, 'match: absent → false');
-  ok(customRunner.matchCustomText('CODE: 483920', 're:code:\\s*\\d{6}') === true, 'match: re: regex');
-  ok(customRunner.matchCustomText('anything', '') === false, 'match: khali pattern → false');
-
-  // ---- Runner: findFreshCard / findFreshOtp (baseline aware) ----
-  const oldCard = { id: 3, text: 'NUMBER: 9876543210\nDEVICE: Samsung\nSTATUS: ACTIVE' };
-  const newCard = { id: 9, text: 'NUMBER: 9812345678\nDEVICE: iPhone\nSTATUS: ACTIVE' };
-  ok(customRunner.findFreshCard([newCard], { baselineMaxId: 9, excludePhones: new Set() }) === null,
-    'fresh card: baseline se pehle ki card reject');
-  ok(customRunner.findFreshCard([newCard, oldCard], { baselineMaxId: 0, excludePhones: new Set(['9812345678']) })?.card?.phone === '9876543210',
-    'fresh card: excluded phone skip → agla card');
-  ok(customRunner.findFreshCard([newCard], { baselineMaxId: 5, excludePhones: new Set() })?.card?.phone === '9812345678',
-    'fresh card: nayi card milti hai');
-  const otpMsgFresh = { id: 11, text: 'NEW SMS\nNUMBER: 9812345678\nMESSAGE: 483920 is your Swiggy OTP' };
-  ok(customRunner.findFreshOtp([otpMsgFresh], { baselineMaxId: 5, phone: '9812345678' })?.code === '483920',
-    'fresh otp: 6-digit code parse');
-  ok(customRunner.findFreshOtp([otpMsgFresh], { baselineMaxId: 11, phone: '' }) === null,
-    'fresh otp: baseline se pehle ka code reject');
-
-  // ---- Runner: executeRoutine with FAKE io (koi network nahi) ----
-  const mkFakeIo = () => {
-    const state = {
-      inbox: {
-        claimbot: [
-          { id: 1, text: 'Welcome! Choose an option', buttons: [[{ text: 'NEW NUMBER' }, { text: 'FIND NUMBER' }]] },
-        ],
-        secondbot: [
-          { id: 2, text: 'second bot ready' },
-        ],
-      },
-      sent: [],
-      clicks: 0,
-      cardTarget: 'claimbot',
-      cardText: 'NUMBER: 9555123456\nDEVICE: Pixel 8\nSTATUS: ACTIVE\nLAST SMS: none',
-    };
-    let idCounter = 100;
-    const io = {
-      probe: async (u) => { if (!state.inbox[u]) throw new Error(`unknown bot ${u}`); return {}; },
-      fetchMessages: async (u, limit = 12) => (state.inbox[u] || []).slice(0, limit),
-      maxIncomingId: async (u) => Math.max(0, ...(state.inbox[u] || []).map((m) => m.id)),
-      latestText: async (u) => (state.inbox[u] || [])[0]?.text || '',
-      latestScreen: async (u) => {
-        const list = (state.inbox[u] || []).slice(0, 6);
-        const newest = list[0] || null;
-        const buttons = newest ? (newest.buttons || []).flat().map((b) => ({ button: b, text: b.text })) : [];
-        return { message: newest, text: newest?.text || '', id: newest?.id || 0, buttons };
-      },
-      sendText: async (u, t) => { state.sent.push([u, t]); },
-      clickButton: async () => {
-        state.clicks += 1;
-        state.inbox[state.cardTarget].unshift({ id: ++idCounter, text: state.cardText });
-        return { message: 'ok' };
-      },
-    };
-    return { io, state };
-  };
-  const bot = { id: 'custom_test1', username: 'claimbot', name: 'ClaimBot', emoji: '🤖' };
-
-  // Claim flow: NEW NUMBER click → card
-  {
-    const { io, state } = mkFakeIo();
-    const steps = [
-      { id: 's1', kind: 'click_button', match: 'NEW NUMBER', typeIfMissing: false, onFail: 'stop', when: null },
-      { id: 's2', kind: 'expect_number', when: null, onFail: 'stop' },
-    ];
-    const r = await customRunner.executeRoutine(steps, io, { bot, baselineMaxId: 1, timeoutMs: 5000 });
-    ok(r.ok && r.card?.phone === '9555123456', 'runner: click → card flow kaam karta hai');
-    ok(state.clicks === 1 && state.sent.length === 0, 'runner: click hua, koi extra text nahi');
-  }
-
-  // Condition skip — response me text na ho to step SKIP
-  {
-    const { io, state } = mkFakeIo();
-    const steps = [
-      { id: 's1', kind: 'send_text', text: 'OTP CONFIRM', when: { match: 'OTP Sent' }, onFail: 'stop' },
-    ];
-    const r = await customRunner.executeRoutine(steps, io, { bot, baselineMaxId: 1, timeoutMs: 5000 });
-    ok(r.ok && state.sent.length === 0, 'runner: condition absent → step skip, kuch nahi bheja');
-    state.inbox.claimbot.unshift({ id: 5, text: '✅ OTP Sent! Check your messages' });
-    const r2 = await customRunner.executeRoutine(steps, io, { bot, baselineMaxId: 4, timeoutMs: 5000 });
-    ok(r2.ok && state.sent.length === 1 && state.sent[0][1] === 'OTP CONFIRM', 'runner: condition present → step chala');
-  }
-
-  // Button na mile + typeIfMissing → typeText bheja
-  {
-    const { io, state } = mkFakeIo();
-    state.inbox.claimbot = [{ id: 1, text: 'no buttons here' }];
-    const steps = [
-      { id: 's1', kind: 'click_button', match: 'REFRESH', typeIfMissing: true, typeText: 'Refresh', onFail: 'stop', when: null },
-    ];
-    const r = await customRunner.executeRoutine(steps, io, { bot, baselineMaxId: 1, timeoutMs: 5000 });
-    ok(r.ok && state.sent[0]?.[1] === 'Refresh', 'runner: button na mile → type fallback');
-  }
-
-  // Button na mile + onFail=stop → fail; onFail=continue → aage
-  {
-    const { io, state } = mkFakeIo();
-    state.inbox.claimbot = [{ id: 1, text: 'no buttons' }];
-    const stopSteps = [{ id: 's1', kind: 'click_button', match: 'REFRESH', typeIfMissing: false, onFail: 'stop', when: null }];
-    const rStop = await customRunner.executeRoutine(stopSteps, io, { bot, baselineMaxId: 1, timeoutMs: 5000 });
-    ok(!rStop.ok, 'runner: onFail=stop → routine fail');
-    const contSteps = [
-      { id: 's1', kind: 'click_button', match: 'REFRESH', typeIfMissing: false, onFail: 'continue', when: null },
-      { id: 's2', kind: 'send_text', text: 'after', when: null, onFail: 'stop' },
-    ];
-    const rCont = await customRunner.executeRoutine(contSteps, io, { bot, baselineMaxId: 1, timeoutMs: 5000 });
-    ok(rCont.ok && state.sent.some(([, t]) => t === 'after'), 'runner: onFail=continue → aage ke steps');
-  }
-
-  // switch_bot — baad ke steps doosre bot ko
-  {
-    const { io, state } = mkFakeIo();
-    const steps = [
-      { id: 's1', kind: 'switch_bot', username: 'secondbot', when: null, onFail: 'stop' },
-      { id: 's2', kind: 'send_text', text: 'hello second', when: null, onFail: 'stop' },
-    ];
-    const r = await customRunner.executeRoutine(steps, io, { bot, baselineMaxId: 0, timeoutMs: 5000 });
-    ok(r.ok && state.sent[0]?.[0] === 'secondbot' && state.sent[0]?.[1] === 'hello second', 'runner: switch_bot ke baad doosre bot me bheja');
-    const badSwitch = [{ id: 's1', kind: 'switch_bot', username: 'ghostbot', when: null, onFail: 'stop' }];
-    const rBad = await customRunner.executeRoutine(badSwitch, io, { bot, baselineMaxId: 0, timeoutMs: 5000 });
-    ok(!rBad.ok, 'runner: unknown bot par switch → fail');
-  }
-
-  // expect_otp — fresh OTP message se code
-  {
-    const { io, state } = mkFakeIo();
-    const steps = [{ id: 's1', kind: 'expect_otp', when: null, onFail: 'stop' }];
-    // OTP message BOT click ke baad aati hai — simulate: pehle se queued jawab
-    state.inbox.claimbot.unshift({ id: 50, text: 'NEW SMS\nNUMBER: 9555123456\nMESSAGE: 112233 is your Swiggy OTP' });
-    const r = await customRunner.executeRoutine(steps, io, { bot, phone: '9555123456', baselineMaxId: 1, timeoutMs: 5000 });
-    ok(r.ok && r.code === '112233', 'runner: expect_otp fresh code leta hai');
-  }
-
-  // Abort kaam karta hai
-  {
-    const { io } = mkFakeIo();
-    const steps = [{ id: 's1', kind: 'send_text', text: 'hi', when: null, onFail: 'stop' }];
-    const r = await customRunner.executeRoutine(steps, io, { bot, baselineMaxId: 0, timeoutMs: 5000, shouldAbort: () => true });
-    ok(!r.ok, 'runner: shouldAbort → fail');
-  }
-
-  // ---- Template-driven end-to-end (Hermes claim template se train) ----
-  {
-    const { io, state } = mkFakeIo();
-    const hermesSteps = customBots.builtinTemplateSteps('claim', 'hermes');
-    const r = await customRunner.executeRoutine(hermesSteps, io, { bot, baselineMaxId: 1, timeoutMs: 5000 });
-    ok(r.ok && r.card?.phone === '9555123456', 'runner: Hermes claim template end-to-end');
-    ok(state.clicks === 1, 'runner: NEW NUMBER pehle hi click hota hai (FIND nahi)');
-  }
-
-  // ---- Training wiring strings (repo style source check) ----
-  const freshSrc = await fsp.readFile(new URL('./fresh-bot.js', import.meta.url), 'utf8');
-  ok(freshSrc.includes("bot.action('ap_telegram_api_reset'")
-    && freshSrc.includes("bot.action('ap_telegram_api_reset_confirm'")
-    && freshSrc.includes('🔑 Telegram API ID / Hash'),
-  'ui: Telegram API ID/hash can be reset and entered again from Settings');
-  ok(freshSrc.includes("bot.action('ap_train_bots'") || freshSrc.includes("['ap_train_bots', 'ap_train_list']"), 'ui: ap_train_bots handler registered');
-  ok(freshSrc.includes('🎓 Train Custom Bot'), 'ui: Settings me Train Custom Bot button');
-  ok(freshSrc.includes('handleCustomBotPending'), 'ui: training text input wired');
-  ok(freshSrc.includes('tr_tmpl_yes_') && freshSrc.includes('tr_testc_') && freshSrc.includes('tr_use_'), 'ui: template + test + use-as-otp-bot wiring');
-  ok(freshSrc.includes('setCustomBotClaimRunner') && freshSrc.includes('setCustomBotRefreshRunner'), 'ui: claim/refresh runners injected');
-  const tgSrc = await fsp.readFile(new URL('./telegram-otp-source.js', import.meta.url), 'utf8');
-  ok(tgSrc.includes('export async function clearTelegramApiCredentials')
-    && !tgSrc.includes('DEFAULT_TELEGRAM_API_ID')
-    && !tgSrc.includes('DEFAULT_TELEGRAM_API_HASH'),
-  'telegram: source has credential reset and no bundled API ID/hash defaults');
-  ok(tgSrc.includes('setCustomBotClaimRunner') && tgSrc.includes('custom-claim-failed'), 'claim: custom runner hook');
-  ok(tgSrc.includes('customBotRefreshRunner') && tgSrc.includes('refresh-training-'), 'refresh: custom runner hook');
   const bsSrc = await fsp.readFile(new URL('./bot-settings.js', import.meta.url), 'utf8');
-  ok(bsSrc.includes('allowKnownCustom'), 'settings: custom otp bot ids allowed');
-
-  // ⚡ Blinkit Pro — wiring (Zepto/Swiggy Pro ki tarah)
   ok(bsSrc.includes("blinkitAccessKey: { string: true, dflt: 'BLKP-SP08-IYFV-BISB-Y5KL'"), 'settings: blinkitAccessKey built-in default');
   ok(bsSrc.includes("toingAccessKey:    { string: true, dflt: 'TNG-6BMI-SHBL-OOLY'"), 'settings: toingAccessKey built-in default (TNG-6BMI-SHBL-OOLY)');
   ok(bsSrc.includes("blinkitBaseUrl:   { string: true, dflt: 'https://storelex.store/webapp'"), 'settings: blinkitBaseUrl default');
@@ -5664,18 +4896,15 @@ console.log('🎓 CUSTOM BOT TRAINING (owner ka apna bot add + train):');
   ok(bsSrc.includes("key === 'blinkitAccessKey'"), 'settings: blinkit key redact display');
   const presetSrc = await fsp.readFile(new URL('./start-source-presets.js', import.meta.url), 'utf8');
   ok(presetSrc.includes("id: 'blinkit_pro'") && presetSrc.includes("accountEngine: 'blinkit_pro'"), 'presets: blinkit_pro preset');
-  ok(presetSrc.includes("id: 'blinkit_hermes'") && presetSrc.includes("id: 'blinkit_hathi'"), 'presets: blinkit hermes/hathi variants');
   ok(presetSrc.includes("'swiggy_pro', 'zepto_pro', 'blinkit_pro', 'toing_pro'"), 'presets: START_SOURCE_PRESET_IDS me blinkit_pro');
-  ok(presetSrc.includes("'blinkit_hermes', 'blinkit_hathi'"), 'presets: legacy ids me blinkit variants');
   ok(presetSrc.includes("(preset.accountEngine === 'blinkit_pro' ? 'blinkit_pro' : 'direct')"), 'presets: startSourcePresetSettings engine map');
   const pipeSrc = await fsp.readFile(new URL('./number-pipeline.js', import.meta.url), 'utf8');
   ok(pipeSrc.includes("import { processSingleNumberViaBlinkitPro } from './blinkit-pro-engine.js'"), 'pipeline: blinkit engine import');
   ok(pipeSrc.includes("=== 'blinkit_pro'") && pipeSrc.includes('processSingleNumberViaBlinkitPro'), 'pipeline: blinkit_pro dispatch');
+  const freshSrc = await fsp.readFile(new URL('./fresh-bot.js', import.meta.url), 'utf8');
   ok(freshSrc.includes("const blinkitPro = await import('./blinkit-pro-engine.js')"), 'ui: blinkit engine import');
   ok(freshSrc.includes('async function showBlinkitProScreen') && freshSrc.includes("bot.action('ap_start_blinkit_pro'"), 'ui: blinkit screen + entry action');
   ok(freshSrc.includes("bot.action('ap_blinkit_key'") && freshSrc.includes("action: 'blinkit_access_key'"), 'ui: blinkit key capture');
-  ok(freshSrc.includes("callback_data: 'ap_start_go_blinkit_hathi'") && freshSrc.includes("callback_data: 'ap_start_go_blinkit_hermes'"), 'ui: blinkit Hathi/Hermes start buttons');
-  ok(freshSrc.includes("engine === 'blinkit_pro'") && freshSrc.includes("'blinkit_hathi' : 'blinkit_hermes'"), 'ui: activeStartPresetId blinkit mapping');
   ok(freshSrc.includes("⚡ BLINKIT PRO SIGNUP"), 'ui: START picker me Blinkit button');
   const apSrc = await fsp.readFile(new URL('./autopilot-engine.js', import.meta.url), 'utf8');
   ok(apSrc.includes("'swiggy_pro', 'blinkit_pro'].includes(rawEngine)"), 'autopilot: blinkit_pro engine allow-list');
@@ -5686,11 +4915,6 @@ console.log('🎓 CUSTOM BOT TRAINING (owner ka apna bot add + train):');
   ok(blinkitEngineSrc.includes('/api/login/send-otp') && blinkitEngineSrc.includes('/api/login/verify-otp'), 'engine: send-otp + verify-otp');
   ok(blinkitEngineSrc.includes('/api/login/export') && blinkitEngineSrc.includes('blinkit-${phone}.json'), 'engine: export + session file name');
   ok(blinkitEngineSrc.includes("markLedger(phone, 'success', { accountKey: imported.key, kind: 'blinkit_pro' })"), 'engine: ledger mark blinkit_pro');
-
-  // 🧹 Cleanup — test-data me custom bots na chhodein
-  for (const leftover of customBots.listCustomBots()) customBots.deleteCustomBot(leftover.id);
-  ok(customBots.listCustomBots().length === 0, 'cleanup: custom bots hata diye');
-  bsMod.setSetting('otpBotProfile', 'hermes');
 }
 
 console.log(`\n✅ ALL PASSED — ${passed} checks`);

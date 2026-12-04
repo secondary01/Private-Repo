@@ -9,7 +9,7 @@
 //      - already registered number pe "Account Found / registered" signal
 //        aata hai → ⚡ OWNER KA RULE: number fauran SKIP (OTP bhejna hi nahi)
 //      - nahi to OTP bhejta hai (sid/tid/device_id agar mile to verify me pass)
-//   3. OTP Telegram OTP Bot (Hathi / Hermes) se poll
+//   3. OTP Firebase SMS inbox se poll
 //   4. POST /api/login/verify-otp { mobile, otp }
 //      - session banti hai (Zepto jaise — koi check_mobile nahi)
 //   5. GET  /api/login/export?mobile=...
@@ -20,10 +20,9 @@
 // Key kabhi log ya report me nahi jaati.
 
 import {
-  waitForTelegramOtpCode,
-  discardCurrentTelegramNumber,
-  captureTelegramOtpWatermark,
-} from './telegram-otp-source.js';
+  snapshotSeenOtpState,
+  waitForOtpCode,
+} from './firebase-numbers.js';
 import {
   importSessionJson,
   getDb,
@@ -155,8 +154,8 @@ export function _setBlinkitOtpPollForTests(fn) {
 
 async function waitForBlinkitOtp(phone, opts) {
   if (blinkitOtpPollOverride) return blinkitOtpPollOverride(phone, opts);
-  const baseline = await captureTelegramOtpWatermark(phone).catch(() => null);
-  return waitForTelegramOtpCode(phone, { ...opts, baseline });
+  const baseline = await snapshotSeenOtpState(phone, { deviceIds: opts?.deviceIds || null }).catch(() => null);
+  return waitForOtpCode(phone, { ...opts, excludeIds: baseline });
 }
 
 export async function processSingleNumberViaBlinkitPro({
@@ -202,7 +201,6 @@ export async function processSingleNumberViaBlinkitPro({
       const until = cooldown.cooldownUntilMs
         ? new Date(cooldown.cooldownUntilMs).toISOString()
         : 'unknown';
-      discardCurrentTelegramNumber(phone);
       return {
         ok: false,
         kind: 'deferred_number_cooldown',
@@ -222,8 +220,6 @@ export async function processSingleNumberViaBlinkitPro({
     };
   }
 
-  const botProfile = String(otpCfg?.otpBotProfile || getSetting('otpBotProfile') || 'hermes').toLowerCase();
-  const botLabel = botProfile === 'hathi' ? '@Hathi_otp_bot (Elephant 🐘)' : '@HermeshuOTPROBOT (Hermes 📨)';
 
   // 0. Preflight — key valid hai ya nahi (fail fast, OTP bhejne se pehle)
   let keyCheck = null;
@@ -251,7 +247,7 @@ export async function processSingleNumberViaBlinkitPro({
   await say([
     `⚡ <b>BLINKIT PRO SIGNUP</b>`,
     `📱 Mobile: <code>${phone}</code>`,
-    `🤖 OTP Bot: <b>${botLabel}</b>`,
+    `📨 OTP Source: <b>Firebase SMS inbox</b>`,
     `🚀 Blinkit gateway se OTP bhej raha hoon…`,
   ].join('\n'));
 
@@ -269,7 +265,6 @@ export async function processSingleNumberViaBlinkitPro({
   // us signal ko pehchano, number fauran skip kar do.
   const regSignal = detectAlreadyRegisteredSignal(otpRes.data);
   if (regSignal) {
-    discardCurrentTelegramNumber(phone);
     if (markUsed) {
       try { await markPoolStatus(entry, 'skipped'); } catch {}
     }
@@ -305,22 +300,23 @@ export async function processSingleNumberViaBlinkitPro({
 
   if (aborted()) return abortResult('after_send_otp');
 
-  // 2. Poll OTP from Telegram Bot (Hathi / Hermes)
-  const otpTimeoutMs = Number(otpCfg?.telegramOtpTimeoutMs || getSetting('telegramOtpTimeoutMs') || 35000);
-  const otpRefreshMs = Number(otpCfg?.telegramOtpRefreshMs || getSetting('telegramOtpRefreshMs') || 3500);
+  // 2. Poll OTP from Firebase SMS inbox
+  const otpTimeoutMs = Number(otpCfg?.timeoutMs || getSetting('otpTimeoutMs') || 35000);
+  const otpPollMs = Number(otpCfg?.pollMs || getSetting('otpPollMs') || 1500);
 
   await say([
     `⚡ <b>BLINKIT PRO SIGNUP</b>`,
     `📱 Mobile: <code>${phone}</code>`,
     `⏳ OTP bhej diya gaya hai!`,
-    `🤖 <b>${botLabel}</b> se OTP lene ka intezar kar raha hoon (${Math.round(otpTimeoutMs / 1000)}s budget)…`,
+    `📨 <b>Firebase SMS inbox</b> se OTP lene ka intezar kar raha hoon (${Math.round(otpTimeoutMs / 1000)}s budget)…`,
   ].join('\n'));
 
   let otpCode = '';
   try {
     const poll = await waitForBlinkitOtp(phone, {
       timeoutMs: otpTimeoutMs,
-      refreshMs: otpRefreshMs,
+      pollMs: otpPollMs,
+      deviceIds: entry?.deviceId ? [entry.deviceId] : null,
       shouldAbort: () => aborted(),
     });
     otpCode = String(poll?.code || '').trim();
@@ -331,7 +327,6 @@ export async function processSingleNumberViaBlinkitPro({
   if (aborted()) return abortResult('after_otp_poll');
 
   if (!otpCode || !/^\d{4,6}$/.test(otpCode)) {
-    discardCurrentTelegramNumber(phone);
     return {
       ok: false,
       kind: 'failed_otp_timeout',

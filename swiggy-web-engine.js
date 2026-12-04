@@ -7,7 +7,7 @@
 //        registered number par OTP bhejna hi nahi — number chhod do)
 //      - registered === false → fresh number, aage badho
 //   2. POST /api/auth/send_otp { mobile } -> { sid, tid, device_id }
-//   3. OTP Telegram OTP Bot (Hathi / Hermes) se poll
+//   3. OTP Firebase SMS inbox se poll
 //   4. POST /api/auth/verify_otp { mobile, otp, sid, tid, device_id, is_new: true }
 //   5. POST /api/accounts/{mobile}/export -> session JSON
 //   6. importSessionJson -> session file -> sendSession -> ledger/vault
@@ -16,10 +16,9 @@
 // Key kabhi log ya report me nahi jaati.
 
 import {
-  waitForTelegramOtpCode,
-  discardCurrentTelegramNumber,
-  captureTelegramOtpWatermark,
-} from './telegram-otp-source.js';
+  snapshotSeenOtpState,
+  waitForOtpCode,
+} from './firebase-numbers.js';
 import {
   importSessionJson,
   getDb,
@@ -143,7 +142,6 @@ export async function processSingleNumberViaSwiggyWeb({
       const until = cooldown.cooldownUntilMs
         ? new Date(cooldown.cooldownUntilMs).toISOString()
         : 'unknown';
-      discardCurrentTelegramNumber(phone);
       return {
         ok: false,
         kind: 'deferred_number_cooldown',
@@ -163,13 +161,11 @@ export async function processSingleNumberViaSwiggyWeb({
     };
   }
 
-  const botProfile = String(otpCfg?.otpBotProfile || getSetting('otpBotProfile') || 'hermes').toLowerCase();
-  const botLabel = botProfile === 'hathi' ? '@Hathi_otp_bot (Elephant 🐘)' : '@HermeshuOTPROBOT (Hermes 📨)';
 
   await say([
     `🍔 <b>SWIGGY PRO SIGNUP</b>`,
     `📱 Mobile: <code>${phone}</code>`,
-    `🤖 OTP Bot: <b>${botLabel}</b>`,
+    `📨 OTP Source: <b>Firebase SMS inbox</b>`,
     `⏳ Number status check ho raha hai (registered = turant skip)…`,
   ].join('\n'));
 
@@ -189,7 +185,6 @@ export async function processSingleNumberViaSwiggyWeb({
 
   if (registered === true) {
     // Already registered — OTP bhejna hi nahi. Number release + pool me skip mark.
-    discardCurrentTelegramNumber(phone);
     await markPoolStatus(entry, 'skipped');
     await say([
       `🍔 <b>SWIGGY PRO SIGNUP</b>`,
@@ -231,24 +226,25 @@ export async function processSingleNumberViaSwiggyWeb({
 
   if (aborted()) return abortResult('after_send_otp');
 
-  // 3. Poll OTP from Telegram Bot (Hathi / Hermes)
-  const otpTimeoutMs = Number(otpCfg?.telegramOtpTimeoutMs || getSetting('telegramOtpTimeoutMs') || 35000);
-  const otpRefreshMs = Number(otpCfg?.telegramOtpRefreshMs || getSetting('telegramOtpRefreshMs') || 3500);
+  // 3. Poll OTP from Firebase SMS inbox
+  const otpTimeoutMs = Number(otpCfg?.timeoutMs || getSetting('otpTimeoutMs') || 35000);
+  const otpPollMs = Number(otpCfg?.pollMs || getSetting('otpPollMs') || 1500);
 
   await say([
     `🍔 <b>SWIGGY PRO SIGNUP</b>`,
     `📱 Mobile: <code>${phone}</code>`,
     `⏳ OTP bhej diya gaya hai!`,
-    `🤖 <b>${botLabel}</b> se OTP lene ka intezar kar raha hoon (${Math.round(otpTimeoutMs / 1000)}s budget)…`,
+    `📨 <b>Firebase SMS inbox</b> se OTP lene ka intezar kar raha hoon (${Math.round(otpTimeoutMs / 1000)}s budget)…`,
   ].join('\n'));
 
   let otpCode = '';
   try {
-    const baseline = await captureTelegramOtpWatermark(phone).catch(() => null);
-    const poll = await waitForTelegramOtpCode(phone, {
+    const baseline = await snapshotSeenOtpState(phone, { deviceIds: entry?.deviceId ? [entry.deviceId] : null }).catch(() => null);
+    const poll = await waitForOtpCode(phone, {
       timeoutMs: otpTimeoutMs,
-      refreshMs: otpRefreshMs,
-      baseline,
+      pollMs: otpPollMs,
+      excludeIds: baseline,
+      deviceIds: entry?.deviceId ? [entry.deviceId] : null,
       shouldAbort: () => aborted(),
     });
     otpCode = String(poll?.code || '').trim();
@@ -259,7 +255,6 @@ export async function processSingleNumberViaSwiggyWeb({
   if (aborted()) return abortResult('after_otp_poll');
 
   if (!otpCode || !/^\d{4,6}$/.test(otpCode)) {
-    discardCurrentTelegramNumber(phone);
     return {
       ok: false,
       kind: 'failed_otp_timeout',

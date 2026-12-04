@@ -1,4 +1,4 @@
-// ===== 🔗 GOLD DROP BRIDGE — @rajafuckbot ko OTP bot se jorna =====
+// ===== 🔗 GOLD DROP BRIDGE — @rajafuckbot ko Firebase pool se jorna =====
 //
 // Owner ka flow (screenshots se, 2026-11-20):
 //   /start → menu → MANUAL CLAIM (3x) → 10-digit number →
@@ -10,13 +10,13 @@
 //   → OTP → VERIFYING OTP FOR CLAIM #3/3 → MANUAL CLAIMS SUMMARY
 //   (CLAIMS COMPLETED: 3/3 · REWARDS WON: n · PRIZES: {...})
 //
-// Pehle owner khud OTP bot (Hathi/Hermes) se code copy karke type karte the
+// Pehle owner khud Firebase pool se code copy karke type karte the
 // (dono chat ek saath khole hua dikhe the). Ab wahi Swiggy World Bot wala
-// system — SWIGGY WORLD BOT + OTP BOT — is bot par lagta hai:
-//   • ek hi spare Telegram user session (otp bots ke liye configured)
+// system — SWIGGY WORLD BOT + FIREBASE POOL — is bot par lagta hai:
+//   • ek hi spare Telegram user session (spare account ke roop me configured)
 //     se @rajafuckbot ke buttons click + text bheja jata hai
-//   • jab bot OTP maangta hai, OTP bot ke chat me REFRESH/VIEW MESSAGES
-//     dabate hue code khud nikal kar wahi type ho jata hai
+//   • jab bot OTP maangta hai, Firebase SMS inbox se code khud nikal kar
+//     wahi type ho jata hai
 //   • har claim ke liye alag watermark — purana OTP kabhi dobara nahi jata
 //   • CANCEL CLAIM / FINISH / STOP CLAIMS buttons ka saaf rakh-rakh
 //
@@ -43,7 +43,7 @@ export const GOLD_DROP_BRIDGE_DEFAULTS = {
   otpRequestTimeoutMs: 60_000,
   // OTP type karne ke baad claim complete/next prompt ka budget.
   otpVerifyWaitMs: 90_000,
-  // OTP inbox (OTP bot chat) me code aane ka intezaar — number ki jaan
+  // OTP inbox (Firebase SMS inbox) me code aane ka intezaar — number ki jaan
   // nahi, isliye alag budget (env se 30s–180s).
   otpInboxTimeoutMs: 90_000,
   // Kitne claims chalne hain (screenshots ke hisaab se 3).
@@ -130,7 +130,7 @@ const plain = (value = '') => String(value ?? '')
   .replace(/&gt;/g, '>')
   .replace(/\u00a0/g, ' ');
 
-// Fancy/small-caps text normalize (OTP bots wale rule ke tarah — bot ka
+// Fancy/small-caps text normalize (Telegram bots wale rule ki tarah — bot ka
 // button text kabhi 𝗠𝗮𝗻𝘂𝗮𝗹 𝗖𝗹𝗮𝗶𝗺 wala fancy font me bhi aa sakta hai).
 const SMALL_CAPS_MAP = {
   'ᴀ': 'A', 'ʙ': 'B', 'ᴄ': 'C', 'ᴅ': 'D', 'ᴇ': 'E', 'ꜰ': 'F', 'ɢ': 'G',
@@ -298,7 +298,7 @@ export function parseGoldDropSummary(text = '') {
 }
 
 // ---------------------------------------------------------------------------
-// 🔌 CLIENT PLUMBING — wahi spare Telegram user session (OTP bots wala)
+// 🔌 CLIENT PLUMBING — wahi spare Telegram user session (spare account wala)
 // ---------------------------------------------------------------------------
 let goldDropBridgeTestClient = null;
 
@@ -782,7 +782,7 @@ export async function probeGoldDropBridge({ limit = 5, config = goldDropBridgeCo
 }
 
 // ---------------------------------------------------------------------------
-// 🎯 MAIN FLOW — MANUAL CLAIM (3x FLOW) @rajafuckbot par, OTP bot se join
+// 🎯 MAIN FLOW — MANUAL CLAIM (3x FLOW) @rajafuckbot par, Firebase pool se join
 // ---------------------------------------------------------------------------
 
 function reportCard(report, html) {
@@ -832,7 +832,7 @@ export async function runGoldDropManualClaim({
     return { ok: false, kind: 'failed_invalid_phone', phone: cleanPhone, reason: '10-digit valid mobile number chahiye (6/7/8/9 se shuru)' };
   }
   if (typeof otpProvider !== 'function') {
-    return { ok: false, kind: 'no-otp-provider', phone: cleanPhone, reason: 'OTP provider missing — OTP bot se code lane ke liye' };
+    return { ok: false, kind: 'no-otp-provider', phone: cleanPhone, reason: 'OTP provider missing — Firebase inbox se code lane ke liye' };
   }
 
   try {
@@ -866,7 +866,7 @@ export async function runGoldDropManualClaim({
           || findGoldDropButtonOnScreens([...fresh, ...all], 'manualClaim'),
       });
 
-      // ---- 2) number prompt → watermark (OTP bot) → number bhejo ----
+      // ---- 2) number prompt → watermark (Firebase) → number bhejo ----
       setPhase('number-prompt');
       await waitForGoldDropReply({
         client, entity, cfg, shouldAbort,
@@ -874,7 +874,7 @@ export async function runGoldDropManualClaim({
         predicate: (fresh, all) => goldDropBridgeHasPromptKind([...fresh, ...all], 'numberPrompt'),
       });
 
-      // 🔖 OTP bot ka watermark number bhejne se THIK PEHLE — iske baad
+      // 🔖 Firebase inbox ka watermark number bhejne se THIK PEHLE — iske baad
       // aaya/edited code hi is claim ka naya OTP hai.
       let watermark = null;
       if (typeof otpWatermark === 'function') {
@@ -932,12 +932,12 @@ export async function runGoldDropManualClaim({
         if (otpRequested?.summary) { summary = parseGoldDropSummary(state.lastScreenText); break; }
         if (otpRequested?.completed) { claimsCompleted = claim; continue; }
 
-        // (b) OTP lao (OTP bot chat se) aur bhejo — watchdog ke saath, kabhi
+        // (b) OTP lao (Firebase SMS inbox se) aur bhejo — watchdog ke saath, kabhi
         //     lock hang na rahe.
         setPhase(`otp-wait-${claim}`);
         await reportCard(report, [
           '🔗 <b>Gold Drop Bridge — Claim ' + claim + '/' + cfg.maxClaims + '</b>',
-          `📱 <code>${cleanPhone}</code> · OTP bot me code ka intezaar (${Math.round(cfg.otpInboxTimeoutMs / 1000)}s)…`,
+          `📱 <code>${cleanPhone}</code> · Firebase inbox me code ka intezaar (${Math.round(cfg.otpInboxTimeoutMs / 1000)}s)…`,
         ].join('\n'));
         const inboxMs = Math.max(20_000, Number(cfg.otpInboxTimeoutMs) || 90_000);
         const fetchStartedAt = Date.now();
@@ -961,7 +961,7 @@ export async function runGoldDropManualClaim({
             phone: cleanPhone,
             claim,
             claimsCompleted,
-            reason: otp?.error || 'OTP bot chat me is claim ka code nahi mila — claim terminate kar diya',
+            reason: otp?.error || 'Firebase SMS inbox me is claim ka code nahi mila — claim terminate kar diya',
           };
         }
         const otpCode = normalizeGoldDropOtp(otp.code);
@@ -1085,10 +1085,10 @@ export async function runGoldDropManualClaim({
 }
 
 // ---------------------------------------------------------------------------
-// 🤖 AUTO BATCH — Swiggy wala fully-auto loop: number OTP bot se khud leh,
+// 🤖 AUTO BATCH — Swiggy wala fully-auto loop: number Firebase pool se khud leh,
 // @rajafuckbot pe khud bhej, 3x claims khud chale, ek number khatam to agla.
 //
-//   getNextNumber({ excludePhones, shouldAbort }) → { phone }   (OTP bot se)
+//   getNextNumber({ excludePhones, shouldAbort }) → { phone }   (Firebase pool se)
 //   runClaim(phone, { report, shouldAbort }) → runGoldDropManualClaim ka result
 //
 // Ek number ka claim fail ho (OTP miss etc.) to wahi number dobara nahi
@@ -1114,7 +1114,7 @@ export async function runGoldDropAutoClaims({
 
   const progressHtml = (phone, note) => [
     '🤖 <b>Gold Drop Bridge — Auto Batch</b>',
-    `📨 OTP bot se number auto-fetch · @${cfg.username}`,
+    `📨 Firebase pool se number auto-fetch · @${cfg.username}`,
     `📊 Processed: <b>${processed}/${want}</b> · Claims: <b>${claimsTotal}</b> · Rewards: <b>${rewardsTotal}</b>`,
     phone ? `📱 Current: <code>${phone}</code>` : '',
     note,
@@ -1126,21 +1126,21 @@ export async function runGoldDropAutoClaims({
         stopped = true;
         break;
       }
-      // 1) 🔢 Number auto-fetch — OTP bot se (Swiggy pipeline waisa hi).
+      // 1) 🔢 Number auto-fetch — Firebase pool se (Swiggy pipeline waisa hi).
       setPhase(`auto-number-${processed + 1}`);
-      await reportCard(report, progressHtml('', 'OTP bot se number le raha hoon…'));
+      await reportCard(report, progressHtml('', 'Firebase pool se number le raha hoon…'));
       const entry = await getNextNumber({
         excludePhones: [...usedPhones],
         shouldAbort: typeof shouldAbort === 'function' ? shouldAbort : null,
       });
       const phone = normalizeGoldDropPhone(entry?.phone);
       if (!isGoldDropPhoneValid(phone)) {
-        throw new Error(`OTP bot se valid mobile number nahi mila: "${String(entry?.phone || '').slice(0, 24)}" — batch ruka`);
+        throw new Error(`Firebase pool se valid mobile number nahi mila: "${String(entry?.phone || '').slice(0, 24)}" — batch ruka`);
       }
       if (usedPhones.has(phone)) {
-        throw new Error(`OTP bot ne wahi number dobara diya: ${phone} — batch ruka`);
+        throw new Error(`Firebase pool ne wahi number dobara diya: ${phone} — batch ruka`);
       }
-      // Number constraint ho gayi hai (OTP bot se claim ho chuki) — pehle
+      // Number constraint ho gayi hai (Firebase pool se li ja chuki) — pehle
       // record kar do, phir claim chalo. STOP is number ke claim ko apne
       // andar rok lega — number kaam nahi jayega.
       usedPhones.add(phone);

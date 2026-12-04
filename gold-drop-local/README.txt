@@ -25,8 +25,7 @@ USE KAISE KARNA HAI:
      neeche balance/solves count dikhega (matlab key kaam kar rahi hai).
      Sirf successful solves ka charge lagta hai (~$0.0012 per solve).
   3. "Kitne numbers process karne hain" set karo → ▶ START dabao.
-  4. App mobile number maangega → apne OTP bot (Hermes/Hathi jo bhi) se
-     NEW NUMBER lo aur yahan daalo → browser me registration + OTP bheja jayega.
+  4. App mobile number maangega → Firebase panel se NEW NUMBER lo aur yahan daalo → browser me registration + OTP bheja jayega.
      Agar beech me security check aaya to app khud NoCaptchaAI se solve kar dega
      (log me "Security check SOLVED (NoCaptchaAI)" dikhega).
   5. OTP tumhare OTP bot me aayega → yahan type karo → verify ho jayega.

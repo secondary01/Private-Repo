@@ -242,7 +242,7 @@ deta tha — sirf "connection error" dikhta tha. Ab:
 | `⏳ FLOOD_WAIT_… · Xm baaki` | Telegram ne us account par rate-limit lagaya | us account ko X min chhodo — bot khud doosra uthayega |
 | `⛔ PEER_FLOOD` | ye account bots ko **message bhej hi nahi sakta** (naya/spammy account) | 1-2 din warm-up, ya naya spare account |
 | `⛔ AUTH_KEY_* / SESSION_REVOKED` | session mar gaya | Add Telegram Account se dobara login |
-| `⛔ CHAT_WRITE_FORBIDDEN` | OTP bot ne us account ko block kiya | doosra account |
+| `⛔ CHAT_WRITE_FORBIDDEN` | number source ne us account ko block kiya | doosra account |
 | `⛔ SESSION_INVALID` | session string adhuri paste hui | poora string dobara paste |
 | `🌐 NETWORK` | network/restart ka jhatka, account theek hai | 15s me khud retry |
 
@@ -252,8 +252,7 @@ deta tha — sirf "connection error" dikhta tha. Ab:
    TELEGRAM_SESSION=<a1> TELEGRAM_SESSION_2=<a2> TELEGRAM_SESSION_3=<a3> \
    npm run telegram:audit
    ```
-   Har account ka jawab: connect → authorize → kaun sa account → OTP bot ke
-   buttons. Jo account fail, uski wajah + fix wahi line me.
+   Har account ka jawab: connect → authorize → kaun sa account → Firebase source check. Jo account fail, uski wajah + fix wahi line me.
 
 4. **Multi-account auto-rotation** (naya): env me
    `TELEGRAM_SESSION`, `TELEGRAM_SESSION_2`, `TELEGRAM_SESSION_3`, `TELEGRAM_SESSION_4`
@@ -341,13 +340,13 @@ Do options hain (START par buttons, ya Settings → 🌍 Account engine):
 
 | | 🧩 OTP BOT + CHROMIUM (default) | 🌍 OTP BOT + SWIGGY WORLD |
 |---|---|---|
-| Number + OTP source | OTP bot (Hermes / Hathi) / Firebase | OTP bot (Hermes / Hathi) / Firebase |
+| Number + OTP source | Firebase pool (device scan + SMS) | Firebase pool (device scan + SMS) |
 | Swiggy call | is bot ka bridge (**Chromium**) | `@SwiggyByWorldBot` |
 | Proxy / WAF solver | zaroori | **bilkul nahi** |
 | Session delivery | `.json` file chat me | `.json` file chat me |
 
 **Swiggy World na chale to 🧩 OTP BOT + CHROMIUM chuno** — number + OTP wahi
-OTP bot se aata rahega, sirf account banane ka rasta Chromium (is bot ka
+Firebase se aata rahega, sirf account banane ka rasta Chromium (is bot ka
 bridge) ho jayega. Dono ek tap ke door hain (Settings me dono buttons, START
 par dono options).
 
@@ -373,16 +372,13 @@ World Bot flow (jaise owner ke screenshots me hai):
    File attach fail ho to logout nahi hota; engine dobara bhejta hai
    (`sessionSent` flag se double send nahi).
 
-#### 🚀 START ke teen source buttons
+#### 🚀 START ka source button
 
 | Button | Number + OTP | Swiggy account kaam |
 |---|---|---|
-| 🤝 HERMESHU + SWIGGYBYWORLD | `@HermeshuOTPROBOT` card | `@SwiggyByworldBot` |
-| 🐘 HATHI WALA BOT | `@Hathi_otp_bot` card | `@SwiggyByworldBot` (wahi world bot engine) |
 | 🌍 SWIGGY BY WORLD | Firebase pool (device scan + SMS) | `@SwiggyByworldBot` |
 
-`⚙️ Advanced` me purane sab option (Firebase only, HardXotp) aur
-**🗑 Delete All Firebase** milta hai.
+`⚙️ Advanced` me **🗑 Delete All Firebase** milta hai.
 
 #### 🔁 Bot pool + failover (saare bot same)
 
@@ -410,19 +406,15 @@ World bots ka default pool: `@SwiggyByworldBot`, `@SwiggyByworld1Bot` …
   dead (skip, bot wahi) · `… login attempts exceeded` = number 2 ghante cooldown.
   Aise case me 20s wait ya retry nahi hota.
 - **Telegram lock re-entrant hai:** world-bot login poora `withTelegramUserClient`
-  (lock) ke andar chalta hai, aur OTP fetch (`snapshotTelegramOtpState` /
-  `waitForTelegramOtpCode`) bhi wahi lock maangta hai. Pehle wo apne hi lock ka
+  (lock) ke andar chalta hai, aur OTP fetch (Firebase stream) bhi wahi
+  lock maangta hai. Pehle wo apne hi lock ka
   intezaar karta reh jata tha = **deadlock** → number aata tha, OTP kabhi nahi
   (aur world bot me type bhi nahi hota tha). Ab `AsyncLocalStorage` se same
   async context me lock re-entrant hai; parallel calls ab bhi serialize hote hain.
-- **REFRESH har second:** OTP Sent ke baad OTP bot (Hermes/Hathi/HardXotp) me
-  `SWIGGY_OTP_REFRESH_MS` (default 1000ms) ke hisaab se REFRESH dabta hai —
-  chat ke aakhri `SWIGGY_OTP_SCAN_LIMIT` (30) messages + number-card ki message
-  id padhi jati hai, aur number bhejne se pehle liya gaya **watermark** tay
-  karta hai ki code naya hai (jaldi aaya OTP bhi miss nahi hota) —
-  button 12 screens tak dhoondha jata hai, na mile to `Refresh` (HardXotp me
-  `View Messages`) text bhej diya jata hai. Pehle sirf "latest" screen dekhi
-  jati thi, isliye dusre number ki card ho to refresh hi nahi hota tha.
+- **OTP stream se turant:** OTP Sent ke baad Firebase stream se OTP ka wait
+  hota hai — number bhejne se pehle liya gaya **watermark** tay karta hai ki
+  code naya hai (jaldi aaya OTP bhi miss nahi hota). Device inbox scan +
+  OTP match stream par hota hai, polling nahi.
 - **Duplicate command nahi:** click se screen badal jaye **ya bot ka callback
   aa jaye** to button ka text dobara nahi bhejta (isliye `OTP Login` do baar
   nahi likha jata — wahi duplicate Swiggy se `login attempts exceeded` karata
@@ -435,11 +427,11 @@ World bots ka default pool: `@SwiggyByworldBot`, `@SwiggyByworld1Bot` …
 - **Flood wait / late reply:** Telegram `Sleeping for 4s/16s on flood wait
   (GetHistory)` par step fail nahi hota: ek waqt me ek GetHistory, slow read
   par 8s cache, read ka waqt step budget me add, timeout par 90s ka late-reply
-  scan (`SWIGGY_WORLD_LATE_REPLY_GRACE_MS`, 0 = off), OTP bot refresh bhi
+  scan (`SWIGGY_WORLD_LATE_REPLY_GRACE_MS`, 0 = off), OTP wait bhi
   throttle par 2–5s. Delete/login ka jawab late aaye to **wahi number** par
   dobara try — naya number nahi.
 - **Delete ke baad wahi number (naya card nahi):** delete hone ke baad koi
-  naya number ya OTP bot se naya card nahi liya jata — jo number delete hua
+  naya number ya Firebase se naya card nahi liya jata — jo number delete hua
   wahi `Login → OTP Login → OTP` par dobara jaata hai.
 - **JSON file + worker bot + stock:** login ke baad bot ke JSON ka pehla `{`
   se aakhri `}` tak ka hissa ek `.json` file me likha jata hai, wahi file
@@ -547,7 +539,7 @@ Owner ka pakka rule: **batch khud na ruke**. Engine me do layer hain:
 2. **Auto-resume** (restart ke baad) — Render deploy/restart, GitHub-Actions
    runner badalna (har ~6 ghante) ya crash ke baad `data/db.json` + cloud vault
    me `wanted` flag rehta hai, aur boot ke ~25s baad bot **wahi batch** (wahi
-   target/source/OTP bot) khud shuru kar deta hai. Manual STOP ya target pura
+   target/source) khud shuru kar deta hai. Manual STOP ya target pura
    hone par flag clear ho jata hai.
 
 Recovery cards `BATCH KHATAM` nahi kehte — wo `↻ Fail-Streak Checkpoint —

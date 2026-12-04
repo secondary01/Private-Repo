@@ -1,4 +1,4 @@
-// ===== 🔐 Telegram Hermes USER LOGIN (sirf local PC par chalana hai) =====
+// ===== 🔐 Telegram SPARE-ACCOUNT USER LOGIN (sirf local PC par chalana hai) =====
 //
 // Ye script SPARE Telegram account ko Teleproto/MTProto se login karke
 // session string `data/telegram.session` me save karti hai. Render par
@@ -20,7 +20,8 @@ import {
   getTelegramOtpConfig,
   saveTelegramApiCredentials,
   saveTelegramSessionString,
-  verifyTelegramOtpConnection,
+  telegramUserClientStatus,
+  withTelegramUserClient,
 } from './telegram-otp-source.js';
 
 dotenv.config();
@@ -29,10 +30,19 @@ const checkOnly = process.argv.includes('--check');
 
 try {
   if (checkOnly) {
-    const result = await verifyTelegramOtpConnection();
-    console.log(`✅ Telegram Hermes connection OK — bot @${result.botUsername}${result.me ? ` · account ${result.me}` : ''}`);
-    if (result.currentPhone) console.log(`📞 Hermes current number: ${result.currentPhone}`);
-    if (result.buttons?.length) console.log(`🔘 Latest buttons: ${result.buttons.join(' | ')}`);
+    const status = await telegramUserClientStatus();
+    if (!status.configured) {
+      console.log(`❌ Telegram spare-account setup pending — missing: ${(status.missing || []).join(', ')}`);
+      await disconnectTelegramUserClient();
+      process.exit(1);
+    }
+    const me = await withTelegramUserClient(async ({ client }) => {
+      try {
+        const u = await client.getMe();
+        return u?.username ? `@${u.username}` : [u?.firstName, u?.lastName].filter(Boolean).join(' ');
+      } catch { return ''; }
+    }).catch(() => '');
+    console.log(`✅ Telegram spare-account connection OK${me ? ` — account ${me}` : ''}`);
     await disconnectTelegramUserClient();
     process.exit(0);
   }
@@ -98,7 +108,7 @@ try {
   }
   console.log(`🔐 Session saved: ${sessionFile}`);
   console.log('Render par is file ki poori value ko TELEGRAM_SESSION env me past karo.');
-  console.log('Saath me TELEGRAM_API_ID, TELEGRAM_API_HASH aur NUMBER_SOURCE=telegram set karo.');
+  console.log('Saath me TELEGRAM_API_ID aur TELEGRAM_API_HASH env me set karo. Number + OTP Firebase pool se aate hain.');
   await client.disconnect().catch(() => {});
 } catch (error) {
   console.error(`❌ Telegram ${checkOnly ? 'check' : 'login'} fail:`, error?.stack || error?.message || error);

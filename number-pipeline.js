@@ -49,13 +49,6 @@ import {
 } from './firebase-numbers.js';
 import { esc, section, sub, field } from './rich-text.js';
 import { normalizeIndianMobileNumber, swiggyNameFromPhone } from './phone-utils.js';
-import { getOtpBotProfile } from './otp-bot-profiles.js';
-import {
-  snapshotTelegramOtpState,
-  captureTelegramOtpWatermark,
-  waitForTelegramOtpCode,
-  discardCurrentTelegramNumber,
-} from './telegram-otp-source.js';
 import {
   worldBotLogin,
   worldBotDeleteAccount,
@@ -317,15 +310,6 @@ async function pushSessionToShopStock({ accountKey = '', phone = '', report = nu
   }
 }
 
-export function isTelegramOtpEntry(entry = null, otpCfg = {}) {
-  const entrySource = String(entry?.otpProvider || entry?.source || '').trim().toLowerCase();
-  if (['telegram', 'hermes', 'hermeshu', 'telegram-hermes'].includes(entrySource)) return true;
-  if (entry?.telegramBotUsername || String(entry?.deviceId || '').startsWith('hermes:')) return true;
-  const cfgSource = String(otpCfg?.numberSource || otpCfg?.source || '').trim().toLowerCase();
-  if (['telegram', 'hermes', 'hermeshu', 'telegram-hermes'].includes(cfgSource)) return true;
-  return otpCfg?.telegramOtpMode === true;
-}
-
 // ---------------------------------------------------------------------------
 // OTP → verify ka ONE-SHOT shared round
 // ---------------------------------------------------------------------------
@@ -481,7 +465,6 @@ export async function processSingleNumber({
   }
   const phone = entry?.phone;
   if (!phone) return { ok: false, kind: 'failed_bad_entry', phone: '', reason: 'Entry me phone nahi hai' };
-  const telegramMode = isTelegramOtpEntry(entry, otpCfg);
 
   // 7-day extracted-number cooldown — selection ke ilawa yahan bhi hard
   // gate hai. Pehle retry-later queue ki purani entry ledger check bypass
@@ -493,7 +476,6 @@ export async function processSingleNumber({
       const until = cooldown.cooldownUntilMs
         ? new Date(cooldown.cooldownUntilMs).toISOString()
         : 'unknown (purani success entry me timestamp nahi)';
-      if (telegramMode) discardCurrentTelegramNumber(phone);
       return {
         ok: false,
         kind: 'deferred_number_cooldown',
@@ -506,7 +488,7 @@ export async function processSingleNumber({
     }
   }
 
-  const deviceIds = !telegramMode && entry?.deviceId ? [entry.deviceId] : null;
+  const deviceIds = entry?.deviceId ? [entry.deviceId] : null;
   const say = async (text) => { if (report) { try { await report(text); } catch {} } };
   const skipRequested = () => {
     try { return Boolean(shouldSkip?.()); } catch { return false; }
@@ -524,33 +506,17 @@ export async function processSingleNumber({
     try { setSwiggyBridgeSessionProgressReporter(userId, say); } catch {}
     try { setSwiggyBridgeSessionAbortChecker(userId, skipRequested); } catch {}
   };
-  const telegramBotLabel = `@${String(entry?.telegramBotUsername || 'HermeshuOTPROBOT').replace(/^@+/, '')}`;
-  // HardXotp me REFRESH button nahi hota — wahan "VIEW MESSAGES" hi naya SMS
-  // dekhta hai. UI wahi naam bole jo asal me click hoga.
-  const telegramRefreshLabel = getOtpBotProfile(entry?.otpBotProfile || '').refreshLabel || 'REFRESH';
-  const sourceLabel = telegramMode ? telegramBotLabel : 'Firebase SMS inbox';
+  // Number + OTP hamesha Firebase SMS inbox se aate hain.
+  const sourceLabel = 'Firebase SMS inbox';
 
-  const telegramTimeoutMs = Number(otpCfg.telegramOtpTimeoutMs ?? otpCfg.hermesOtpTimeoutMs ?? 20_000);
-  const telegramRefreshMs = Number(otpCfg.telegramOtpRefreshMs ?? otpCfg.hermesOtpRefreshMs ?? 2_500);
-  // Telegram mode me Hermes-specific values hi authoritative hain.
-  // Autopilot ka generic Firebase config (90s timeout, 3s wait, 1.5s poll)
-  // agar saath aa jaye to bhi Hermes flow 20s / 0s / Refresh interval se
-  // hi chalega — warna "20 second me New Number" wala rule toot jata hai.
-  const resolvedTimeoutMs = Number(telegramMode ? telegramTimeoutMs : (otpCfg.timeoutMs ?? 90_000));
+  const resolvedTimeoutMs = Number(otpCfg.timeoutMs ?? 90_000);
   const waitCfg = {
-    waitMs: Number(telegramMode ? (otpCfg.telegramWaitMs ?? otpCfg.hermesWaitMs ?? 0) : (otpCfg.waitMs ?? 3_000)),
+    waitMs: Number(otpCfg.waitMs ?? 3_000),
     timeoutMs: resolvedTimeoutMs,
-    pollMs: Number(telegramMode ? telegramRefreshMs : (otpCfg.pollMs ?? 1_500)),
-    refreshMs: telegramRefreshMs,
-    acceptAnyAfterMs: Number(
-      telegramMode
-        ? (otpCfg.telegramAcceptAnyAfterMs ?? otpCfg.hermesAcceptAnyAfterMs ?? Math.min(15_000, Math.floor((resolvedTimeoutMs || 20_000) * 0.75)))
-        : (otpCfg.acceptAnyAfterMs ?? 15_000)
-    ),
+    pollMs: Number(otpCfg.pollMs ?? 1_500),
+    acceptAnyAfterMs: Number(otpCfg.acceptAnyAfterMs ?? 15_000),
   };
-  const snapshotOtp = () => telegramMode
-    ? snapshotTelegramOtpState(phone)
-    : snapshotSeenOtpState(phone, { deviceIds });
+  const snapshotOtp = () => snapshotSeenOtpState(phone, { deviceIds });
   const waitOtp = (targetPhone, cfg = {}) => {
     // Engine aksar STOP+SKIP combined callback bhejta hai, lekin pipeline
     // khud bhi dono ko hamesha combine rakhegi — warna shouldSkip akela
@@ -562,17 +528,11 @@ export async function processSingleNumber({
         try { return Boolean(aborted() || callerAbort?.()); } catch { return aborted(); }
       },
     };
-    return telegramMode
-      ? waitForTelegramOtpCode(targetPhone, combinedCfg)
-      : waitForOtpCode(targetPhone, combinedCfg);
+    return waitForOtpCode(targetPhone, combinedCfg);
   };
   const otpWaitSeconds = Math.max(1, Math.round((waitCfg.timeoutMs || 0) / 1000));
-  const waitLine = telegramMode
-    ? `⏳ OTP bhej diya — <b>${esc(telegramBotLabel)}</b> me ${telegramRefreshLabel} dabate hue ${otpWaitSeconds}s tak naya OTP check kar raha hoon.`
-    : '⏳ OTP bhej diya — Firebase inbox live poll kar raha hoon (jaise hi SMS forward hoga, code mil jayega).';
-  const pollLine = telegramMode
-    ? `${telegramRefreshLabel} par naya OTP check kar raha hoon (${otpWaitSeconds}s)…`
-    : 'Firebase SMS inbox live poll kar raha hoon…';
+  const waitLine = '⏳ OTP bhej diya — Firebase inbox live poll kar raha hoon (jaise hi SMS forward hoga, code mil jayega).';
+  const pollLine = 'Firebase SMS inbox live poll kar raha hoon…';
 
   const mapVerify = (r, failKind) => {
     if (r.status === 'manual_skip' || skipRequested()) return abortResult(r.stage || 'otp_verify');
@@ -607,7 +567,7 @@ export async function processSingleNumber({
     // Scanner ne agar device ko Firebase clients ke ONLINE status par
     // explicitly chuna hai, to use last incoming SMS ki age par dobara
     // mat roko. SMS na aana device ke band honay ka saboot nahi hai.
-    const skipLastSeenGate = telegramMode || Boolean(otpCfg.skipLastSeenGate);
+    const skipLastSeenGate = Boolean(otpCfg.skipLastSeenGate);
     if (deviceIds?.length && activeWindowMs > 0 && !skipLastSeenGate) {
       let lastActivityMs = null;
       // Engine ka parallel scan pehle hi ye device probe kar chuka hai to
@@ -807,9 +767,7 @@ export async function processSingleNumber({
       waitOtp, sourceLabel,
       waitText: section('⏳ Fresh OTP Wait — Step 3/3', [
         `📱 <b>Number:</b> <code>${esc(phone)}</code>`,
-        sub(telegramMode
-          ? `Fresh registration OTP — Hermes card par Refresh dabate hue naya OTP check kar raha hoon (${otpWaitSeconds}s)…`
-          : 'Fresh registration OTP — inbox live poll kar raha hoon…'),
+        sub('Fresh registration OTP — inbox live poll kar raha hoon…'),
       ].join('\n')),
     });
     if (round3.status !== 'ok') return mapVerify(round3, 'failed_fresh_otp_miss');
@@ -830,8 +788,6 @@ export async function processSingleNumber({
     if (aborted()) return abortResult('exception');
     console.error('[Pipeline]', err?.stack || err?.message);
     return { ok: false, kind: 'failed_exception', phone, reason: String(err?.message || err) };
-  } finally {
-    if (telegramMode) discardCurrentTelegramNumber(phone);
   }
 }
 
@@ -868,8 +824,7 @@ export async function processSingleNumberViaWorldBot({
   if (!phone) return { ok: false, kind: 'failed_bad_entry', phone: '', reason: 'Entry me phone nahi hai' };
 
   const deviceIds = entry?.deviceId ? [entry.deviceId] : null;
-  // Numbers Hermes/Hathi/Firebase — teeno se aa sakte hain. OTP bhi wahin se.
-  const telegramMode = isTelegramOtpEntry(entry, otpCfg);
+  // Numbers + OTP hamesha Firebase pool se aate hain.
   const say = async (text) => { if (report) { try { await report(text); } catch {} } };
   const skipRequested = () => {
     try { return Boolean(shouldSkip?.()); } catch { return false; }
@@ -903,7 +858,7 @@ export async function processSingleNumberViaWorldBot({
   // ⏱ Do ALAG budgets — owner ne saaf kaha: "number ki life 20 second nahi".
   //   • 20s  = bot ke screen par "OTP Sent" confirm hone ka budget
   //            (worldBotLogin → waitForOtpSent)
-  //   • inbox = OTP SOURCE (Hermes/Firebase) me code aane ka intezaar — ye
+  //   • inbox = OTP SOURCE (Firebase) me code aane ka intezaar — ye
   //            number ki jaan nahi, isliye 90s default (env se badla ja sakta).
   const worldOtpInboxMs = Math.min(
     180_000,
@@ -916,46 +871,17 @@ export async function processSingleNumberViaWorldBot({
   const timeoutMs = worldOtpInboxMs;
   const pollMs = Number(otpCfg.pollMs ?? 1_500);
   const acceptAnyAfterMs = Math.min(15_000, Math.floor(worldOtpInboxMs / 2));
-  const telegramTimeoutMs = worldOtpInboxMs;
-  // 🔄 Owner: "OTP Sent ke baad OTP bot me har second REFRESH dabao, 20s me
-  // OTP aa jaye to copy karke world bot me do." Isliye world-bot flow me
-  // refresh 1s par (purana 2.5s).
-  const telegramRefreshMs = Math.max(
-    800,
-    Number(process.env.SWIGGY_OTP_REFRESH_MS ?? otpCfg.telegramOtpRefreshMs ?? 1_000) || 1_000
-  );
 
   // Har OTP round ka apna baseline: purana SMS/OTP kabhi reuse na ho.
   // 🔖 Watermark = number/delete-trigger bhejne se THIK PEHLE ka OTP state.
   // Iske baad aaya ya edit hua code hi is number ka OTP hai — isliye jaldi
   // (2s me) aa gaya OTP bhi miss nahi hota.
   const makeOtpWatermark = () => async () => {
-    if (telegramMode) {
-      try { return await captureTelegramOtpWatermark(phone); } catch { return null; }
-    }
     try { return await snapshotSeenOtpState(phone, { deviceIds }); } catch { return null; }
   };
 
   const makeOtpProvider = () => async (ctx = {}) => {
     if (aborted()) return { code: '', aborted: true };
-    if (telegramMode) {
-      // Pipeline ka diya watermark pehle; na ho to abhi ka state.
-      let baseline = ctx?.watermark || null;
-      if (!baseline) {
-        try { baseline = await captureTelegramOtpWatermark(phone); } catch {
-          try { baseline = await snapshotTelegramOtpState(phone); } catch {}
-        }
-      }
-      const res = await waitForTelegramOtpCode(phone, {
-        waitMs: 0,
-        timeoutMs: telegramTimeoutMs,
-        refreshMs: telegramRefreshMs,
-        acceptAnyAfterMs,
-        baseline,
-        shouldAbort,
-      });
-      return res || { code: '' };
-    }
     let seen = ctx?.watermark || null;
     if (!seen) {
       try { seen = await snapshotSeenOtpState(phone, { deviceIds }); } catch {}
@@ -1277,9 +1203,7 @@ export async function processSingleNumberViaWorldBot({
     await say(section('🌍 World Bot — Login Shuru', [
       `📱 <b>Number:</b> <code>${esc(phone)}</code>`,
       `🤖 Bot: <code>@${esc(botUsername)}</code>`,
-      telegramMode
-        ? '→ Number + OTP OTP-bot chat se · account Swiggy World Bot se banega'
-        : '→ /start → Login → OTP Login → number → OTP (Firebase inbox se)',
+      '→ /start → Login → OTP Login → number → OTP (Firebase inbox se)',
       existingKey ? sub('Is number ka purana saved account hai — bot naam na poochhe to delete flow chalega.') : '',
     ].filter(Boolean).join('\n')));
     if (aborted()) return abortResult('before-login');
@@ -1457,7 +1381,7 @@ export async function processSingleNumberViaWorldBot({
     if (aborted()) return abortResult('after-delete');
 
     // ---- Fresh login (ab naam poochhna chahiye) ----
-    // 🔁 Owner ka rule: yahan NA naya number, na OTP bot se naya card. Jo
+    // 🔁 Owner ka rule: yahan NA naya number, na Firebase se naya card. Jo
     // number delete hua wahi dobara Login → OTP Login → OTP par jaata hai.
     await say(section('✅ World Bot — Delete Ho Gaya — Wahi Number Login', [
       `📱 <code>${esc(phone)}</code> · @${esc(botUsername)}`,

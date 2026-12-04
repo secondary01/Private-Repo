@@ -57,16 +57,15 @@ const {
   isAutopilotRunning,
   formatPoolStatus,
   formatFirebaseSourceStatus,
-  formatTelegramSourceStatus,
   formatNumberSourceStatus,
   formatScanCandidateStates,
   poolExhaustedReasonText,
-  resolveAutopilotNumberSource,
   formatCompactAutopilotCard,
   numberDecisionWindowMs,
   setAutopilotNeverStop,
 } = await import('./autopilot-engine.js');
-const { isFirebaseConfigured, firebaseSetupHintLines, listPoolNumbers, _countDeviceOnlineStates } = await import('./firebase-numbers.js');
+const { isFirebaseConfigured, firebaseSetupHintLines, listPoolNumbers, fetchOtpCandidates, snapshotSeenOtpState, _countDeviceOnlineStates } = await import('./firebase-numbers.js');
+const { findFreshGoldDropReward } = await import('./gold-drop-rewards.js');
 const telegramOtp = await import('./telegram-otp-source.js');
 const { classifyTelegramError } = await import('./telegram-account-health.js');
 const zeptoPro = await import('./zepto-pro-engine.js');
@@ -86,11 +85,8 @@ const { readFile } = await import('node:fs/promises');
 let goldDropRunning = false;
 let goldDropRun = null;
 const sources = await import('./firebase-sources.js');
-const otpBotProfiles = await import('./otp-bot-profiles.js');
 const startPresets = await import('./start-source-presets.js');
 const shopStock = await import('./shop-bot-stock.js');
-const customBots = await import('./custom-bots.js');
-const customRunner = await import('./custom-bot-runner.js');
 const bs = await import('./bot-settings.js');
 const proxyPool = await import('./proxy-pool.js');
 const {
@@ -107,18 +103,13 @@ const { startKeepAlive } = await import('./keep-alive.js');
 const instanceInfo = await import('./instance-info.js');
 const instanceShard = await import('./instance-shard.js');
 const worldBot = await import('./swiggy-world-bot.js');
-// 🔗 Gold Drop bot (@rajafuckbot) ko OTP bot se jodne wala bridge —
-// MANUAL CLAIM (3x FLOW) me OTP khud OTP bot se aa jata hai.
+// 🔗 Gold Drop bot (@rajafuckbot) se jodne wala bridge — MANUAL CLAIM (3x
+// FLOW) me number + OTP Firebase pool se aate hain; spare Telegram account
+// sirf @rajafuckbot se baat karta hai.
 const goldDropBridge = await import('./gold-drop-bridge.js');
-// 🤖 Gold Drop AI bot (@GoldDropAi — "It's ✌️ Life") ko OTP bot se jodne
-// wala bridge — CLAIM REWARD flow me number aur OTP dono OTP bot se khud.
+// 🤖 Gold Drop AI bot (@GoldDropAi — "It's ✌️ Life") se jodne wala bridge —
+// CLAIM REWARD flow me number aur OTP dono Firebase pool se aate hain.
 const goldDropAiBridge = await import('./golddropai-bridge.js');
-// 🎓 Custom trained OTP bots — claim/refresh hooks telegram-otp-source me
-// inject karo (coding wala Hermes/Hathi flow jab custom profile active ho to
-// owner ki training se replace ho jata hai). Custom profiles provider custom-
-// bots.js ne otp-bot-profiles.js me already register kar diya hai.
-try { telegramOtp.setCustomBotClaimRunner(customRunner.runCustomClaim); } catch (e) { console.warn('[FreshBot] custom claim runner wire fail:', e?.message || e); }
-try { telegramOtp.setCustomBotRefreshRunner(customRunner.runCustomRefresh); } catch (e) { console.warn('[FreshBot] custom refresh runner wire fail:', e?.message || e); }
 
 // ---------------------------------------------------------------------------
 // Process guards — ek stray async error poore bot ko NA maare.
@@ -355,7 +346,7 @@ const kb = (rows) => ({ parse_mode: 'HTML', link_preview_options: { is_disabled:
 
 // ---------------------------------------------------------------------------
 // 🔍 Pro-X V3 Numbers/OTP — panel ke API endpoints se seedha (koi helper bot
-// nahi: na Hermes, na Hathi). Token sirf env se: PROX_DASHBOARD_TOKEN
+// nahi). Token sirf env se: PROX_DASHBOARD_TOKEN
 // (fallback DASHBOARD_TOKEN). Token na ho ya endpoint fail ho to card me
 // imaandari se error dikhta hai — kabhi fake number/OTP nahi.
 // ---------------------------------------------------------------------------
@@ -441,7 +432,7 @@ async function proxNumbersCard() {
       ? `🔑 Latest OTP: <code>${esc(code)}</code> (Pro-X v3 • /api/v1/otp/latest • live)`
       : '🔑 Latest OTP: — (koi OTP nahi mila)');
   }
-  lines.push('', sub('Source: Pro-X v3 API endpoints — is flow me koi helper bot (Hermes/Hathi) nahi hai.'));
+  lines.push('', sub('Source: Pro-X v3 API endpoints.'));
   return { text: section('🔍 PRO-X V3 NUMBERS', lines.join('\n')), rows: proxNumbersRows() };
 }
 
@@ -455,20 +446,19 @@ function fmtDuration(ms) {
   return `${sec}s`;
 }
 
+// Number/OTP source hamesha Firebase pool hai — Telegram OTP-bot source
+// hata diya gaya. Ye helpers ab hamesha Firebase batate hain (baaki code
+// inhe hi poochhta hai, isliye naam wahi rakhe hain).
 function telegramSettingEnabled() {
-  try { return bs.getSetting('telegramOtpMode') === true; } catch { return false; }
+  return false;
 }
 
 function resolvedNumberSourceMode() {
-  try {
-    return resolveAutopilotNumberSource({ telegramSetting: telegramSettingEnabled() });
-  } catch {
-    return telegramSettingEnabled() ? 'telegram' : 'firebase';
-  }
+  return 'firebase';
 }
 
 function isTelegramNumberSource() {
-  return resolvedNumberSourceMode() === 'telegram';
+  return false;
 }
 
 function telegramProviderStatus() {
@@ -483,7 +473,7 @@ function normalizedTelegramSnapshot(snap = {}) {
   return {
     ...snap,
     sourceMode: 'telegram',
-    telegramBotUsername: snap.telegramBotUsername || status.botUsername || 'HermeshuOTPROBOT',
+    telegramBotUsername: snap.telegramBotUsername || status.botUsername || '',
     telegramConfigured: runningSnapshot || snap.telegramConfigured !== undefined
       ? Boolean(snap.telegramConfigured ?? status.configured)
       : Boolean(status.configured),
@@ -508,16 +498,10 @@ function normalizedTelegramSnapshot(snap = {}) {
 }
 
 function numberSourceLine(snap = getAutopilotSnapshot()) {
-  const normalized = normalizedTelegramSnapshot(snap);
-  return normalized.sourceMode === 'telegram'
-    ? field('📨 Telegram Hermes', formatTelegramSourceStatus(normalized))
-    : field('🔥 Firebase', formatFirebaseSourceStatus(normalized));
+  return field('🔥 Firebase', formatFirebaseSourceStatus(normalizedTelegramSnapshot(snap)));
 }
 
 function activeSourceLine() {
-  if (isTelegramNumberSource()) {
-    return field('📨 Telegram Hermes', formatTelegramSourceStatus(normalizedTelegramSnapshot(getAutopilotSnapshot())));
-  }
   try {
     const src = sources.getActiveSource();
     if (!src) return field('🔥 Firebase', '— (koi source nahi)');
@@ -530,30 +514,21 @@ function activeSourceLine() {
   }
 }
 
-// Abhi ka OTP bot label (Hermes / HardXotp) — UI me hamesha wahi dikhao jo
-// batch chalayega.
-function activeOtpBotLabel() {
-  try { return otpBotProfiles.getOtpBotProfile(bs.getSetting('otpBotProfile')).label; } catch { return 'Hermes'; }
-}
-
 function startCard() {
   const snap = getAutopilotSnapshot();
   if (snap.running) return runningCard(snap);
   if (snap.finishedAt) return summaryCard(snap);
-  const telegram = isTelegramNumberSource();
   const target = Number(bs.getSetting('target')) || 100;
   const maxMin = Number(bs.getSetting('maxMinutes')) || 120;
   const engineWorld = bs.getSetting('accountEngine') === 'worldbot';
   return statusCard(instanceInfo.instanceTitle('🆕 Swiggy Fresh Bot'), [
     field('Status', 'READY — START ka wait'),
-    telegram
-      ? `📨 <b>Source:</b> ${mono(`${activeOtpBotLabel().toUpperCase()} ONLY`)} · 🔥 Firebase ${mono('OFF')}`
-      : activeSourceLine(),
+    activeSourceLine(),
     `🌍 <b>Engine:</b> ${engineWorld ? mono(`WORLD BOT @${worldBot.worldBotUsername()}`) : mono('CHROMIUM')}`,
     `🎯 <b>Batch:</b> ${mono(`${target} fresh`)} · ${mono(`${maxMin} min`)} · never-stop ${mono(bs.getSetting('autoContinue') ? 'ON' : 'OFF')}`,
     `🧭 <b>Flow:</b> ${mono(engineWorld
       ? 'LOGIN › OTP › JSON'
-      : (telegram ? 'NEW › OTP › VERIFY › ADDR › FRESH' : 'POOL › OTP › INBOX › VERIFY › ADDR › FRESH'))}`,
+      : 'POOL › OTP › INBOX › VERIFY › ADDR › FRESH')}`, 
     ``,
     '<b>Next:</b> START dabao → source chuno → batch chalu.',
   ].filter(Boolean));
@@ -606,13 +581,10 @@ function settingsCard() {
     field('Never-stop', bs.getSetting('autoContinue') ? 'ON' : 'OFF'),
     field('Offline', bs.getSetting('allowOffline') ? 'ON' : 'OFF'),
     ``,
-    field('Source', isTelegramNumberSource() ? `Telegram · ${activeOtpBotLabel()}` : 'Firebase'),
-    field('OTP bot', bs.fmtSetting('otpBotProfile')),
+    field('Source', 'Firebase pool'),
     field('Engine', engineWorld ? `Swiggy World @${worldBot.worldBotUsername()}` : 'Chromium (direct)'),
     engineWorld ? '' : field('Proxies', proxyLine),
-    field('OTP wait', isTelegramNumberSource()
-      ? `${bs.fmtSetting('telegramOtpTimeoutMs')} · refresh ${bs.fmtSetting('telegramOtpRefreshMs')}`
-      : bs.fmtSetting('otpWaitMs')),
+    field('OTP wait', bs.fmtSetting('otpWaitMs')),
     ``,
     details([
       activeSourceLine(),
@@ -638,10 +610,6 @@ const settingsRows = () => {
       { text: `🔁 Never-stop: ${bs.getSetting('autoContinue') ? 'ON' : 'OFF'}`, callback_data: 'ap_toggle_neverstop', style: 'success' },
       { text: `📴 Offline: ${bs.getSetting('allowOffline') ? 'ON' : 'OFF'}`, callback_data: 'ap_toggle_offline' },
     ],
-    [
-      { text: `📨 Telegram: ${bs.fmtSetting('telegramOtpMode')}`, callback_data: 'ap_toggle_telegram', style: 'primary' },
-      { text: `🤖 ${bs.fmtSetting('otpBotProfile')}`, callback_data: 'ap_pick_otp_bot', style: 'primary' },
-    ],
     // 🛡️ NoCaptchaAI — Gold Drop security check (Turnstile) auto-solve key
     [{ text: `🛡️ NoCaptchaAI: ${bs.fmtSetting('nocapApiKey')}`, callback_data: 'ap_nocap_key', style: 'primary' }],
     [
@@ -653,7 +621,7 @@ const settingsRows = () => {
         style: 'primary',
       }]),
     ],
-    // 👤 Owner: "otp bot + chromium" aur "otp bot + swiggy world" — dono options
+    // 👤 Owner: "firebase + chromium" aur "firebase + swiggy world" — dono options
     // ek hi screen par, jo chalu hai us par ✓.
     [
       {
@@ -667,26 +635,17 @@ const settingsRows = () => {
         style: 'primary',
       },
     ],
-    ...(isTelegramNumberSource() ? [[
-      { text: `⏳ OTP wait: ${bs.fmtSetting('telegramOtpTimeoutMs')}`, callback_data: 'ap_pick_telegram_wait' },
-      { text: `🔄 Refresh: ${bs.fmtSetting('telegramOtpRefreshMs')}`, callback_data: 'ap_pick_telegram_refresh' },
-    ]] : []),
-    [
-      { text: '👤 Add Telegram Account', callback_data: 'ap_telegram_account', style: 'success' },
-      { text: `🧪 Test ${activeOtpBotLabel()}`, callback_data: 'ap_test_hermes' },
-    ],
+    [{ text: '👤 Add Telegram Account', callback_data: 'ap_telegram_account', style: 'success' }],
     [{ text: '🔑 Telegram API ID / Hash', callback_data: 'ap_telegram_api_settings', style: 'primary' }],
     [
       { text: '📦 Shop Stock', callback_data: 'ap_shop_stock', style: 'success' },
       { text: '🔎 World screen', callback_data: 'ap_world_probe' },
     ],
-    // 🎓 Custom bot training — owner apna koi bhi OTP/SMS bot add + train kare
-    [{ text: '🎓 Train Custom Bot', callback_data: 'ap_train_bots', style: 'success' }],
     [
       { text: '🩺 Diagnose', callback_data: 'ap_diag' },
       { text: '🗑 Remove Telegram', callback_data: 'ap_remove_telegram', style: 'danger' },
     ],
-    // 🧙‍♂️ Quick Setup wizard — ek tap me saara setup (engine + OTP bot + proxy + start)
+    // 🧙‍♂️ Quick Setup wizard — ek tap me saara setup (engine + Firebase source + proxy + start)
     [{ text: '🧙‍♂️ Quick Setup', callback_data: 'ap_setup_wizard', style: 'success' }],
     [{ text: '↩️ Back', callback_data: 'ap_home', style: 'primary' }],
   ];
@@ -841,21 +800,6 @@ const GAP_PRESETS = [
   { label: '0s', v: 0 }, { label: '5s', v: 5000 }, { label: '15s', v: 15000 },
   { label: '30s', v: 30000 }, { label: '60s', v: 60000 },
 ];
-const TELEGRAM_WAIT_PRESETS = [
-  { label: '20s (default)', v: 20000 },
-  { label: '30s', v: 30000 },
-  { label: '45s', v: 45000 },
-  { label: '60s', v: 60000 },
-  { label: '90s', v: 90000 },
-];
-const TELEGRAM_REFRESH_PRESETS = [
-  { label: '1s', v: 1000 },
-  { label: '2s', v: 2000 },
-  { label: '2.5s (default)', v: 2500 },
-  { label: '3s', v: 3000 },
-  { label: '5s', v: 5000 },
-];
-
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
@@ -1094,49 +1038,30 @@ async function sendSessionFile(chatId, { jsonText = '', filename = 'session.json
 
 // ---------------------------------------------------------------------------
 // 🚀 START → source chuno
-// Owner ka rule: START dabane par poochho — Hermes bot, HardXotp bot, ya
-// Firebase. Isi screen par "Delete All Firebase" bhi hai taaki purani 400+
-// list ek tap me saaf ho jaye.
+// Owner ka rule: START dabane par source chuno — number + OTP hamesha
+// Firebase pool se. Isi screen par "Delete All Firebase" bhi hai taaki
+// purani 400+ list ek tap me saaf ho jaye.
 // ---------------------------------------------------------------------------
-// Owner ka rule: START par sirf TEEN source buttons —
-//   1) HERMESHU + SWIGGYBYWORLD (combined)  2) HATHI WALA BOT  3) SWIGGY BY WORLD
-// Advanced (Firebase only / HardXotp) alag screen par, taaki main screen saaf
-// rahe aur galti se galat source na chale.
+// Owner ka rule: START par sirf source buttons — Firebase + Chromium,
+// Firebase + Swiggy World, ya Pro Web flows. Main screen saaf rahe aur
+// galti se galat source na chale.
 function activeStartPresetId() {
   const engine = bs.getSetting('accountEngine');
-  if (engine === 'toing_pro') {
-    const prof = bs.getSetting('otpBotProfile');
-    return prof === 'hathi' ? 'toing_hathi' : 'toing_hermes';
-  }
-  if (engine === 'zepto_pro') {
-    const prof = bs.getSetting('otpBotProfile');
-    return prof === 'hathi' ? 'zepto_hathi' : 'zepto_hermes';
-  }
-  if (engine === 'swiggy_pro') {
-    const prof = bs.getSetting('otpBotProfile');
-    return prof === 'hathi' ? 'swiggy_hathi' : 'swiggy_hermes';
-  }
-  if (engine === 'blinkit_pro') {
-    const prof = bs.getSetting('otpBotProfile');
-    return prof === 'hathi' ? 'blinkit_hathi' : 'blinkit_hermes';
-  }
-  const normEngine = engine === 'worldbot' ? 'worldbot' : 'direct';
-  const tgMode = telegramSettingEnabled();
-  // 👤 Owner ke options: OTP bot + Chromium ya OTP bot + Swiggy World ya Toing Pro.
-  if (tgMode) return normEngine === 'worldbot' ? 'otp_world' : 'otp_chromium';
-  return normEngine === 'worldbot' ? 'world' : '';
+  if (engine === 'toing_pro') return 'toing_pro';
+  if (engine === 'zepto_pro') return 'zepto_pro';
+  if (engine === 'swiggy_pro') return 'swiggy_pro';
+  if (engine === 'blinkit_pro') return 'blinkit_pro';
+  // 👤 Owner ke options: Firebase + Chromium ya Firebase + Swiggy World.
+  return engine === 'worldbot' ? 'world' : 'otp_chromium';
 }
 
-function otpBotChoiceRows() {
-  const status = telegramProviderStatus();
-  const tick = status.configured ? '✅' : '⚙️';
+function startSourceChoiceRows() {
   const active = activeStartPresetId();
   const presetRow = (id, style = 'success') => {
     const preset = startPresets.getStartSourcePreset(id);
     if (!preset) return null;
-    const needsTg = preset.sourceMode === 'telegram';
     return [{
-      text: `${needsTg ? tick : '🔥'} ${preset.label}${active === id ? ' ✓' : ''}`,
+      text: `🔥 ${preset.label}${active === id ? ' ✓' : ''}`,
       callback_data: `ap_start_go_${id}`,
       style: preset.accountEngine === 'worldbot' ? 'primary' : style,
     }];
@@ -1146,37 +1071,16 @@ function otpBotChoiceRows() {
     [{ text: `🛒 ZEPTO PRO SIGNUP`, callback_data: 'ap_start_zepto_pro', style: 'primary' }],
     [{ text: `⚡ BLINKIT PRO SIGNUP`, callback_data: 'ap_start_blinkit_pro', style: 'primary' }],
     [{ text: `🌐 TOING PRO WEB SIGNUP`, callback_data: 'ap_start_toing_pro', style: 'primary' }],
-    // 👤 Owner: "otp bot + chromium" aur "otp bot + swiggy world" — do saaf option.
+    // 👤 Owner: "firebase + chromium" aur "firebase + swiggy world" — do saaf option.
     presetRow('otp_chromium'),
     presetRow('otp_world'),
-    presetRow('hathi'),
     presetRow('world'),
-    [{ text: '⚙️ Advanced (Firebase only / HardXotp)', callback_data: 'ap_start_adv' }],
     [{ text: '🗑 Delete All Firebase', callback_data: 'ap_src_delete_all', style: 'danger' }],
     [{ text: '↩️ Back', callback_data: 'ap_home' }],
   ].filter(Boolean);
 }
 
-// Advanced screen — pehle wala poora picker (per-bot + Firebase only).
-function advancedSourceRows() {
-  const status = telegramProviderStatus();
-  const fbCount = (() => { try { return sources.listSources().length; } catch { return 0; } })();
-  const ready = status.configured ? '✅' : '⚙️';
-  const activeProfile = bs.getSetting('otpBotProfile');
-  const botRows = otpBotProfiles.listOtpBotProfiles().map((profile) => [{
-    text: `${ready} ${profile.emoji || '📨'} ${profile.label} bot${activeProfile === profile.id ? ' ✓' : ''}`,
-    callback_data: `ap_start_go_${profile.id}`,
-    style: 'success',
-  }]);
-  return [
-    ...botRows,
-    [{ text: `🔥 Firebase (${fbCount})`, callback_data: 'ap_start_go_firebase', style: 'primary' }],
-    [{ text: '↩️ Back', callback_data: 'ap_start' }],
-  ];
-}
-
 function startSourceCard() {
-  const status = telegramProviderStatus();
   const fbCount = (() => { try { return sources.listSources().length; } catch { return 0; } })();
   const active = activeStartPresetId();
   const presetLines = startPresets.listStartSourcePresets().flatMap((preset) => [
@@ -1187,9 +1091,8 @@ function startSourceCard() {
   const activePreset = active ? startPresets.getStartSourcePreset(active) : null;
   return section('🚀 Batch Source', [
     field('Selected', activePreset ? activePreset.shortLabel : 'Firebase only'),
-    field('Telegram', status.configured ? 'ready' : 'account add karo'),
     field('Firebase', `${fbCount} source`),
-    field('OTP wait', `${bs.fmtSetting('telegramOtpTimeoutMs')} · na aaye to number skip`),
+    field('OTP wait', `${bs.fmtSetting('otpTimeoutMs')} · na aaye to number skip`),
     field('Shop stock', `${shopStock.shopStockStatus().pending}/10 — 10 par JSON files`),
     ``,
     sub('Neeche ek option chuno — wahi is batch ka source lock hoga.'),
@@ -1205,7 +1108,7 @@ async function showStartSourcePicker(ctx) {
   }
   await ctx.answerCbQuery().catch(() => {});
   const text = startSourceCard();
-  const rows = otpBotChoiceRows();
+  const rows = startSourceChoiceRows();
   await ctx.editMessageText(text, kb(rows))
     .catch(async () => { await ctx.reply(text, kb(rows)).catch(() => {}); });
 }
@@ -1226,32 +1129,20 @@ async function launchBatch(ctx, opts = {}) {
   // START picker se aaya source: settings yahin lock karo taaki engine,
   // pipeline aur UI — teeno ek hi source par rahein.
   const rawChoice = String(opts.source || '').trim().toLowerCase();
-  // 🚀 Teen main buttons (Hermes+World / Hathi / Swiggy by World) preset hain:
-  // ek tap me number-source + account-engine dono set ho jate hain.
+  // 🚀 START preset: ek tap me account-engine set ho jata hai; number/OTP
+  // source hamesha Firebase pool hi rehta hai.
   const preset = startPresets.getStartSourcePreset(rawChoice);
   if (preset) {
     const patch = startPresets.startSourcePresetSettings(preset) || {};
     for (const [key, value] of Object.entries(patch)) {
       try { bs.setSetting(key, value); } catch {}
     }
-    if (patch.otpBotProfile) {
-      try { telegramOtp.setActiveOtpBotProfile(patch.otpBotProfile); } catch {}
-    }
     console.log(`[FreshBot] 🚀 START preset: ${startPresets.startSourcePresetLine(preset)}`);
   }
-  const chosen = preset
-    ? (preset.sourceMode === 'telegram' ? preset.otpBotProfile : 'firebase')
-    : rawChoice;
-  if (otpBotProfiles.isOtpBotProfileId(chosen)) {
-    try { bs.setSetting('otpBotProfile', chosen); } catch {}
-    try { bs.setSetting('telegramOtpMode', true); } catch {}
-    try { telegramOtp.setActiveOtpBotProfile(chosen); } catch {}
-  } else if (chosen === 'firebase') {
-    try { bs.setSetting('telegramOtpMode', false); } catch {}
-  }
 
-  // 🌍 World Bot mode me number-source Hermes nahi hota, lekin wahi spare
-  // Telegram account chahiye (bot ke buttons click karne ke liye).
+  // 🌍 World Bot mode me number/OTP Firebase pool se aate hain, lekin
+  // @SwiggyByworldBot ke buttons click karne ke liye wahi spare Telegram
+  // account chahiye.
   const worldBotEngine = bs.getSetting('accountEngine') === 'worldbot';
   if (worldBotEngine) {
     // ⚠️ Ye status function ASYNC hai — await ke bina Promise milta tha,
@@ -1268,7 +1159,7 @@ async function launchBatch(ctx, opts = {}) {
       await ctx.answerCbQuery('👤 World Bot ke liye spare Telegram account chahiye!', { show_alert: true }).catch(() => {});
       await ctx.reply(
         section('👤 World Bot — Telegram Account Required', [
-          `🌍 <code>@${esc(worldBot.worldBotUsername())}</code> ke buttons click karne ke liye wahi spare Telegram user session chahiye jo OTP bots ke liye use hota hai.`,
+          `🌍 <code>@${esc(worldBot.worldBotUsername())}</code> ke buttons click karne ke liye wahi spare Telegram user session chahiye.`,
           '',
           ...telegramOtp.telegramOtpSetupHintLines(),
         ].join('\n')),
@@ -1281,25 +1172,7 @@ async function launchBatch(ctx, opts = {}) {
     }
   }
 
-  if (!worldBotEngine && isTelegramNumberSource()) {
-    const status = telegramProviderStatus();
-    if (telegramLoginFlow || status.loginInProgress) {
-      await ctx.answerCbQuery('⏳ Telegram login chal raha hai — pehle Add Telegram Account complete karo.', { show_alert: true }).catch(() => {});
-      await ctx.reply(telegramAccountCard(), kb(telegramLoginRows())).catch(() => {});
-      return;
-    }
-    if (!status.configured) {
-      await ctx.answerCbQuery('👤 Pehle Telegram account add karo!', { show_alert: true }).catch(() => {});
-      await ctx.reply(
-        section('👤 Add Telegram Account Required', telegramOtp.telegramOtpSetupHintLines().join('\n')),
-        kb([
-          [{ text: '👤 Add Telegram Account', callback_data: 'ap_telegram_account', style: 'success' }],
-          [{ text: '⚙️ Settings', callback_data: 'ap_settings', style: 'primary' }, { text: '🏠 Menu', callback_data: 'ap_home' }],
-        ])
-      ).catch(() => {});
-      return;
-    }
-  } else if (!isTelegramNumberSource() && !isFirebaseConfigured()) {
+  if (!isFirebaseConfigured()) {
     await ctx.answerCbQuery('⚙️ Firebase config pending!', { show_alert: true }).catch(() => {});
     await ctx.reply(section('⚙️ Firebase Setup Pending', firebaseSetupHintLines().join('\n')),
       kb([[{ text: '🏠 Menu', callback_data: 'ap_home', style: 'primary' }]])).catch(() => {});
@@ -1340,26 +1213,16 @@ async function launchBatch(ctx, opts = {}) {
     },
   };
 
-  // START picker ne jo chuna woh env NUMBER_SOURCE ko bhi override karta hai
-  // (user ka explicit choice). Khali ho to purana resolve logic chalta hai.
-  const explicitMode = preset
-    ? preset.sourceMode
-    : (otpBotProfiles.isOtpBotProfileId(chosen)
-      ? 'telegram'
-      : (chosen === 'firebase' ? 'firebase' : ''));
-  const lockedSourceMode = explicitMode || resolvedNumberSourceMode();
-  const lockedOtpBot = lockedSourceMode === 'telegram'
-    ? otpBotProfiles.normalizeOtpBotProfileId(chosen || bs.getSetting('otpBotProfile'))
-    : '';
+  // Source hamesha Firebase pool hai — is run ka source yahin lock kar do.
+  const lockedSourceMode = 'firebase';
   startAutopilot({
     userId: String(ctx.from.id),
-    telegramSetting: telegramSettingEnabled(),
-    // Is run ka source yahin lock kar do. Hermes/HardXotp ON ho to stale env
-    // ya beech-run setting is batch ko Firebase par nahi ghuma sakti.
+    telegramSetting: false,
+    // Is run ka source yahin lock kar do. Stale env ya beech-run setting is
+    // batch ko Firebase se hata nahi sakti.
     sourceMode: lockedSourceMode,
     numberSource: lockedSourceMode,
     source: lockedSourceMode,
-    otpBot: lockedOtpBot,
     // Engine choice isi batch ke liye lock — preset/Settings jo kehta hai wahi.
     accountEngine: ['worldbot', 'toing_pro', 'zepto_pro', 'swiggy_pro', 'blinkit_pro'].includes(bs.getSetting('accountEngine')) ? bs.getSetting('accountEngine') : 'direct',
     ui,
@@ -1406,7 +1269,7 @@ bot.action(/^ap_appr_ok_(\d+)$/, async (ctx) => {
     tgReady
       ? '1️⃣ Neeche <b>▶️ START</b> dabao → 🍔 Swiggy ya 🛒 Zepto chuno'
       : '1️⃣ Pehle <b>👤 Add Telegram Account</b> dabao — spare account login karo (number pre-selected milega, ✅ dabana bas)',
-    '2️⃣ Phir <b>OTP bot</b> chuno (🐘 Hathi / 📨 Hermes)',
+    '2️⃣ Phir <b>source</b> chuno (number + OTP Firebase pool se)',
     '3️⃣ Batch chalu — fresh session JSON yahin chat me aayega',
   ].join('\n')), kb(welcomeRows)).catch(() => {});
 });
@@ -1520,104 +1383,50 @@ async function diagCard() {
       lines.push(field('🛡 WAF token', w.hasToken ? `✅ hai (${w.tokenAgeMin}m purana, ${esc(w.source)})` : (w.stale ? '⚠️ expired — start par naya banega' : '— start par banega')));
     } catch { lines.push(field('🛡 WAF token', '—')); }
   }
-  const diagTelegramMode = isTelegramNumberSource();
-  if (diagTelegramMode) {
-    // Telegram-only mode me Firebase ko "toota hua" mat dikhao — number aur
-    // OTP dono spare Telegram account → Hermes se aa rahe hain.
-    const status = telegramProviderStatus();
-    const runSnap = getAutopilotSnapshot();
-    const botName = String(status.botUsername || 'HermeshuOTPROBOT').replace(/^@+/, '');
-    lines.push(field('📨 Number source', `Telegram only — Hermes @${esc(botName)}`));
-    const accounts = status.accounts || { count: 0, healthy: 0, accounts: [] };
-    const tag = (() => { try { return telegramOtp.telegramSessionTag(); } catch { return ''; } })();
-    if (tag && accounts.count <= 1) {
-      lines.push(field('🔑 Session tag', `${mono(tag)} <i>(duplicate = conflict)</i>`));
-    }
-    if (accounts.count > 1) {
-      lines.push(field('👥 Accounts', `${mono(`${accounts.healthy}/${accounts.count} READY`)} · active #${Number(status.accountSlot) + 1}`));
-      for (const line of (accounts.accounts || []).map((a) => a.line || '')) {
-        lines.push(sub(String(line)));
-      }
-      lines.push(sub('Account flood/dead ho to bot khud agla account uthata hai — batch rukta nahi.'));
-    } else {
-      lines.push(sub('Ek account. 4 ke liye TELEGRAM_SESSION, _2, _3, _4 env me daalo.'));
-    }
-    if (status.lastErrorCode && status.lastErrorCode !== 'UNKNOWN') {
-      lines.push(field('🧯 Last account error', `${mono(status.lastErrorLabel || status.lastErrorCode)}${status.lastErrorHint ? `\n<i>${esc(status.lastErrorHint)}</i>` : ''}`));
-    }
-    lines.push(field('👤 Telegram account', status.configured
-      ? `✅ ${status.me ? `${esc(status.me)} · ` : ''}API ${status.apiIdPresent && status.apiHashPresent ? '✅' : '❌'} · session ${status.sessionPresent ? '✅' : '❌'}`
-      : `❌ pending${status.missing?.length ? ` — missing ${esc(status.missing.join(', '))}` : ''} · Settings → Add Telegram Account`));
-    lines.push(field('⏳ Hermes timing', `OTP wait ${bs.fmtSetting('telegramOtpTimeoutMs')} · REFRESH har ${bs.fmtSetting('telegramOtpRefreshMs')}`));
+  // 🔥 Firebase — number/OTP source hamesha Firebase pool hai.
 
-    if (runSnap.running) {
-      lines.push(field('📨 Hermes', `● running — ${esc(formatNumberSourceStatus(runSnap))}${status.currentPhone ? ` · ${esc(status.currentPhone)}` : ''}`));
-      lines.push(field('📱 Number pool', esc(formatPoolStatus(runSnap))));
-    } else if (telegramLoginFlow || status.loginInProgress) {
-      lines.push(field('📨 Hermes', `⏳ login — ${telegramLoginFlow ? esc(telegramLoginStageLabel(telegramLoginFlow.stage)) : 'chal raha hai'}`));
-      lines.push(field('📱 Number pool', 'login ke baad FIND NUMBER'));
-    } else if (!status.configured) {
-      lines.push(field('📨 Hermes', '❌ Add Telegram Account pehle'));
-      lines.push(field('📱 Number pool', 'Telegram-only — Firebase pool use nahi hota'));
+  // Firebase (active source verify = shallow root read, halka test)
+  try {
+    const src = sources.getActiveSource();
+    if (src) {
+      const t0 = Date.now();
+      const v = await sources.verifySource(src.id);
+      lines.push(field('🔥 Firebase', v.ok
+        ? `✅ reachable ${Date.now() - t0}ms — ${esc(src.name)}`
+        : `❌ ${esc(v.error || 'unreachable')} — URL/auth/rules check karo`));
     } else {
-      try {
-        const t0 = Date.now();
-        const v = await telegramOtp.verifyTelegramOtpConnection({ sendStartIfEmpty: true });
-        lines.push(field('📨 Hermes', `✅ reachable ${Date.now() - t0}ms — @${esc(String(v.botUsername || botName).replace(/^@+/, ''))}${v.me ? ` · ${esc(v.me)}` : ''}`));
-        lines.push(field('📱 Number pool', v.currentPhone
-          ? `current ${mono(v.currentPhone)}`
-          : 'koi card nahi — batch FIND NUMBER se shuru'));
-        lines.push(field('🔘 Hermes buttons', v.buttons?.length ? esc(v.buttons.slice(0, 10).join(' · ')) : 'koi button nahi mila'));
-      } catch (e) {
-        lines.push(field('📨 Hermes', `❌ ${esc(String(e?.message || e).slice(0, 140))}`));
-        lines.push(field('📱 Number pool', 'Settings → 🧪 Test se dobara'));
-      }
+      lines.push(field('🔥 Firebase', '❌ koi active source nahi (⚙️ Settings → Firebase Sources)'));
     }
-    lines.push(field('📟 Device gate', 'bypass — Hermes STATUS: ACTIVE hi source'));
-  } else {
-    // Firebase (active source verify = shallow root read, halka test)
+  } catch (e) { lines.push(field('🔥 Firebase', `❌ ${esc(String(e?.message || e).slice(0, 120))}`)); }
+  // Pool count (asli test — thoda slow ho sakta hai, isliye alag try).
+  // Batch chal raha ho to yahan ACTIVE dobara apply NAHI karte: engine
+  // kisi fallback source par ho sakta hai aur uske OTP usi DB me aayenge.
+  try {
+    const runSnap = getAutopilotSnapshot();
+    if (runSnap.running) {
+      lines.push(field('📱 Number pool', `● batch chal raha hai — ${esc(formatNumberSourceStatus(runSnap))}: ${esc(formatPoolStatus(runSnap))}`));
+    } else {
+      sources.applyActiveSource();
+      const pool = await listPoolNumbers();
+      const deviceStates = _countDeviceOnlineStates(pool);
+      const fallbackCount = Math.max(0, sources.listRunSources().length - 1);
+      lines.push(field('📱 Number pool', pool.length
+        ? `✅ ${pool.length} numbers · online ${deviceStates.online} · unknown ${deviceStates.unknown} · offline ${deviceStates.offline}`
+        : `⚠️ 0 numbers — clients/paths check karo${fallbackCount ? ` · baaki ${fallbackCount} source auto-try` : ''}`));
+    }
+  } catch (e) {
+    let fallbackNote = '';
     try {
-      const src = sources.getActiveSource();
-      if (src) {
-        const t0 = Date.now();
-        const v = await sources.verifySource(src.id);
-        lines.push(field('🔥 Firebase', v.ok
-          ? `✅ reachable ${Date.now() - t0}ms — ${esc(src.name)}`
-          : `❌ ${esc(v.error || 'unreachable')} — URL/auth/rules check karo`));
-      } else {
-        lines.push(field('🔥 Firebase', '❌ koi active source nahi (⚙️ Settings → Firebase Sources)'));
-      }
-    } catch (e) { lines.push(field('🔥 Firebase', `❌ ${esc(String(e?.message || e).slice(0, 120))}`)); }
-    // Pool count (asli test — thoda slow ho sakta hai, isliye alag try).
-    // Batch chal raha ho to yahan ACTIVE dobara apply NAHI karte: engine
-    // kisi fallback source par ho sakta hai aur uske OTP usi DB me aayenge.
-    try {
-      const runSnap = getAutopilotSnapshot();
-      if (runSnap.running) {
-        lines.push(field('📱 Number pool', `● batch chal raha hai — ${esc(formatNumberSourceStatus(runSnap))}: ${esc(formatPoolStatus(runSnap))}`));
-      } else {
-        sources.applyActiveSource();
-        const pool = await listPoolNumbers();
-        const deviceStates = _countDeviceOnlineStates(pool);
-        const fallbackCount = Math.max(0, sources.listRunSources().length - 1);
-        lines.push(field('📱 Number pool', pool.length
-          ? `✅ ${pool.length} numbers · online ${deviceStates.online} · unknown ${deviceStates.unknown} · offline ${deviceStates.offline}`
-          : `⚠️ 0 numbers — clients/paths check karo${fallbackCount ? ` · baaki ${fallbackCount} source auto-try` : ''}`));
-      }
-    } catch (e) {
-      let fallbackNote = '';
-      try {
-        const fallbackCount = Math.max(0, sources.listRunSources().length - 1);
-        if (fallbackCount) fallbackNote = ` · batch me baaki ${fallbackCount} ACTIVE source(s) auto-try honge`;
-      } catch {}
-      lines.push(field('📱 Number pool', `❌ First-try ACTIVE source: ${esc(String(e?.message || e).slice(0, 140))}${fallbackNote}`));
-    }
-    // Device last-seen gate
-    {
-      const w = Number(process.env.PREMIUM_DEVICE_ACTIVE_WINDOW_MS);
-      const wMs = Number.isFinite(w) && w > 0 ? w : 60_000;
-      lines.push(field('📟 Device gate', `last activity ≤${Math.round(wMs / 1000)}s (PREMIUM_DEVICE_ACTIVE_WINDOW_MS)`));
-    }
+      const fallbackCount = Math.max(0, sources.listRunSources().length - 1);
+      if (fallbackCount) fallbackNote = ` · batch me baaki ${fallbackCount} ACTIVE source(s) auto-try honge`;
+    } catch {}
+    lines.push(field('📱 Number pool', `❌ First-try ACTIVE source: ${esc(String(e?.message || e).slice(0, 140))}${fallbackNote}`));
+  }
+  // Device last-seen gate
+  {
+    const w = Number(process.env.PREMIUM_DEVICE_ACTIVE_WINDOW_MS);
+    const wMs = Number.isFinite(w) && w > 0 ? w : 60_000;
+    lines.push(field('📟 Device gate', `last activity ≤${Math.round(wMs / 1000)}s (PREMIUM_DEVICE_ACTIVE_WINDOW_MS)`));
   }
   // Proxies — sirf direct-API engine me (World Bot me proxy hoti hi nahi).
   if (!diagWorld) {
@@ -1769,7 +1578,77 @@ bot.command('session', async (ctx) => {
   }
 });
 
-// Gold Drop: source selection followed by a reward target and one live card.
+// ---------------------------------------------------------------------------
+// 🔥 GOLD DROP — number + OTP sirf Firebase pool se (OTP bot system khatam).
+//   • Number: listPoolNumbers() se pehla unused valid number.
+//   • OTP: fetchOtpCandidates() poll karke 6-digit code (Swiggy sender ko
+//     chhod kar — Gold Drop ka OTP kisi aur sender se aata hai).
+//   • Reward SMS: fetchOtpCandidates() ke body par extractGoldDropReward().
+// Spare Telegram account sirf @rajafuckbot / @GoldDropAi se baat karne ke
+// liye use hota hai (bridge modules ke andar) — number/OTP ke liye nahi.
+// ---------------------------------------------------------------------------
+async function getNextFirebasePoolNumber(excludePhones = []) {
+  const pool = await listPoolNumbers();
+  const excluded = new Set((excludePhones || []).map((p) => String(p).replace(/\D/g, '').slice(-10)));
+  const entry = (pool || []).find((e) => {
+    const phone = String(e?.phone || '').replace(/\D/g, '').slice(-10);
+    return /^[6789]\d{9}$/.test(phone) && !excluded.has(phone);
+  });
+  if (!entry) throw new Error('Firebase pool me koi fresh number nahi mila');
+  return { phone: String(entry.phone).replace(/\D/g, '').slice(-10) };
+}
+
+// Firebase inbox se Gold Drop OTP (6-digit, Swiggy sender ko chhod kar).
+// Baseline = pehle se dekhe gaye candidates (snapshotSeenOtpState).
+async function waitForFirebaseOtpCode(phone, { baseline = null, timeoutMs = 30_000, shouldAbort = null } = {}) {
+  const deadline = Date.now() + Math.max(1_000, Number(timeoutMs) || 30_000);
+  const seen = baseline && baseline.ids instanceof Set ? baseline.ids : new Set();
+  const seenCodes = baseline && baseline.codes instanceof Set ? baseline.codes : new Set();
+  const aborted = () => Boolean(typeof shouldAbort === 'function' && shouldAbort());
+  if (aborted()) return { code: '', aborted: true };
+  for (;;) {
+    try {
+      const cands = await fetchOtpCandidates(phone);
+      const fresh = (cands || [])
+        .filter((c) => !seen.has(c.idKey) && !seenCodes.has(c.code))
+        .filter((c) => /^\d{6}$/.test(String(c.code || '')))
+        .filter((c) => !/swiggy|swgtns/i.test(`${c.body || ''} ${c.meta || ''}`))
+        .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+      if (fresh.length) return { code: fresh[0].code, via: fresh[0].via, ts: fresh[0].ts, idKey: fresh[0].idKey };
+    } catch {
+      // poll error = ek round skip, agla poll phir try karega
+    }
+    if (aborted()) return { code: '', aborted: true };
+    if (Date.now() >= deadline) return { code: '' };
+    await new Promise((r) => setTimeout(r, 1500));
+    if (aborted()) return { code: '', aborted: true };
+  }
+}
+
+// Firebase inbox se Gold Drop reward SMS ("reward code XXXXXX").
+// Baseline = pehle ke message bodies (dobara deliver na ho).
+async function waitForFirebaseGoldDropReward(phone, { baseline = [], deliveredCodes = [], timeoutMs = 10_000 } = {}) {
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+  const baselineTexts = Array.isArray(baseline) ? baseline.map(String) : [];
+  const delivered = new Set(deliveredCodes || []);
+  for (;;) {
+    try {
+      const cands = await fetchOtpCandidates(phone);
+      const messages = (cands || []).map((c) => ({ id: c.idKey, text: c.body || '' }));
+      const reward = findFreshGoldDropReward(messages, {
+        phone,
+        baseline: baselineTexts,
+        deliveredCodes: [...delivered],
+        cardPhoneOf: () => phone,
+      });
+      if (reward) return reward;
+    } catch {}
+    if (Date.now() >= deadline) return '';
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+// Gold Drop: Firebase pool se number/OTP, phir reward target aur ek live card.
 bot.action('gold_drop_offer', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (pending.get(String(ctx.from.id))?.action === 'gold_drop_target') pending.delete(String(ctx.from.id));
@@ -1781,11 +1660,10 @@ bot.action('gold_drop_offer', async (ctx) => {
     field('Batch code', 'KKD2LS01261026'),
     '',
     'Registration link kholkar details bharein aur apne eligible pack ki photo upload karein.',
-    'OTP source aur target chunein. Aapki di hui pack photo aur terms acceptance use hongi.',
+    'Number + OTP Firebase pool se aayenge; target chunein. Aapki di hui pack photo aur terms acceptance use hongi.',
     'Offer ki eligibility aur terms website par verify karein; reward guaranteed nahi hai.',
   ].join('\n')), kb([
-    [{ text: '📨 Hermes', callback_data: 'gold_drop_start_hermes' }, { text: '🐘 Hathi', callback_data: 'gold_drop_start_hathi' }],
-    [{ text: '🔐 HardXotp', callback_data: 'gold_drop_start_chauhan' }],
+    [{ text: '🔥 Firebase pool se shuru karo', callback_data: 'gold_drop_start', style: 'success' }],
     [{ text: '🔗 @rajafuckbot 3x claim (auto)', callback_data: 'gold_drop_bridge_open' }],
     [{ text: '🤖 @GoldDropAi claim (auto)', callback_data: 'golddropai_bridge_open' }],
     [{ text: '🌐 Registration kholen', url: 'https://golddropgolddhamaka.com/register' }],
@@ -1801,33 +1679,31 @@ bot.action('gold_checker_open', async (ctx) => {
   await ctx.answerCbQuery().catch(() => {});
   await ctx.reply(section('🎟 Gold Drop code checker', [
     'Codes check karne ke liye official site par GET OTP submit hoga; OTP verify nahi hoga.',
-    'Har code ke liye selected OTP bot ka number use hoga. Website ke security check ke bina submit nahi hoga.',
-    'Source button dabane se aap redemption website ki terms accept karte hain.',
+    'Har code ke liye Firebase pool ka number use hoga. Website ke security check ke bina submit nahi hoga.',
+    'Start dabane se aap redemption website ki terms accept karte hain.',
   ].join('\n')), kb([
-    [{ text: '📨 Hermes', callback_data: 'gold_checker_source_hermes' }, { text: '🐘 Hathi', callback_data: 'gold_checker_source_hathi' }],
-    [{ text: '🔐 HardXotp', callback_data: 'gold_checker_source_chauhan' }],
+    [{ text: '🔥 Firebase pool se check karo', callback_data: 'gold_checker_start', style: 'success' }],
     [{ text: '📄 Terms padhein', url: 'https://www.golddropwins.com/terms-and-conditions' }],
     [{ text: '🏠 Home', callback_data: 'ap_home' }],
   ])).catch(() => {});
 });
 
-bot.action(/^gold_checker_source_(hermes|hathi|chauhan)$/, async (ctx) => {
+bot.action('gold_checker_start', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (ctx.chat?.type !== 'private') return ctx.answerCbQuery('Private chat mein kholen.', { show_alert: true }).catch(() => {});
   if (goldDropRunning || isAutopilotRunning()) return ctx.answerCbQuery('Ek run pehle se chal raha hai.', { show_alert: true }).catch(() => {});
-  if (!telegramOtp.isTelegramOtpConfigured()) return ctx.answerCbQuery('Pehle Telegram OTP account configure karein.', { show_alert: true }).catch(() => {});
-  pending.set(String(ctx.from.id), { action: 'gold_checker_codes', source: ctx.match[1] });
+  if (!isFirebaseConfigured()) return ctx.answerCbQuery('Pehle Firebase configure karein (Settings → Firebase Sources).', { show_alert: true }).catch(() => {});
+  pending.set(String(ctx.from.id), { action: 'gold_checker_codes' });
   await ctx.answerCbQuery().catch(() => {});
   await ctx.reply('🎟 Ab codes paste karein ya .txt file bhejein (maximum 100, ek code per line).').catch(() => {});
 });
 
-async function startGoldChecker(ctx, source, codes) {
+async function startGoldChecker(ctx, codes) {
   if (goldDropRunning || isAutopilotRunning()) throw new Error('Ek run pehle se chal raha hai.');
-  if (!telegramOtp.isTelegramOtpConfigured()) throw new Error('Telegram OTP account configure nahi hai.');
+  if (!isFirebaseConfigured()) throw new Error('Firebase configure nahi hai.');
   goldDropRunning = true;
   const run = { owner: String(ctx.from.id), chatId: ctx.chat.id, stop: false };
   goldDropRun = run;
-  const previousProfile = telegramOtp.getActiveOtpBotProfile().id;
   let browser;
   let card;
   let done = 0;
@@ -1837,16 +1713,15 @@ async function startGoldChecker(ctx, source, codes) {
     const update = async text => ctx.telegram.editMessageText(run.chatId, card.message_id, undefined,
       section('🎟 Code checker', [field('Progress', `${done} / ${codes.length}`), field('Status', text)].join('\n')),
       kb([[{ text: '⏹ STOP', callback_data: 'gold_drop_stop' }]])).catch(() => {});
-    telegramOtp.setActiveOtpBotProfile(source);
     const { launchGoldDropChecker, checkGoldDropCode } = await loadGoldDropChecker();
     browser = await launchGoldDropChecker(findChromePath());
     for (const code of codes) {
       if (run.stop) break;
-      await update('OTP bot se number le raha hoon');
-      const entry = await telegramOtp.getNextTelegramNumber({ forceNew: usedPhones.size > 0, excludePhones: [...usedPhones], shouldAbort: () => run.stop });
+      await update('Firebase pool se number le raha hoon');
+      const entry = await getNextFirebasePoolNumber([...usedPhones]);
       if (run.stop) break;
       const mobile = String(entry?.phone || '').replace(/\D/g, '').slice(-10);
-      if (!/^[6789]\d{9}$/.test(mobile) || usedPhones.has(mobile)) throw new Error('OTP bot se naya valid number nahi mila');
+      if (!/^[6789]\d{9}$/.test(mobile) || usedPhones.has(mobile)) throw new Error('Firebase pool se naya valid number nahi mila');
       usedPhones.add(mobile);
       await update('Official form check ho raha hai');
       const result = await checkGoldDropCode(browser, { code, name: 'Rahul Kumar', mobile });
@@ -1862,15 +1737,13 @@ async function startGoldChecker(ctx, source, codes) {
     else await ctx.reply('⚠️ Code checker shuru nahi ho saka.').catch(() => {});
   } finally {
     if (browser) await browser.close().catch(() => {});
-    telegramOtp.resetActiveOtpBotProfile();
-    telegramOtp.setActiveOtpBotProfile(previousProfile);
     goldDropRun = null;
     goldDropRunning = false;
   }
 }
 
-// Choose the source first, then the number of reward SMS messages to collect.
-bot.action(/^gold_drop_start_(hermes|hathi|chauhan)$/, async (ctx) => {
+// Firebase pool se number/OTP — pehle target chuno, phir run shuru.
+bot.action('gold_drop_start', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (ctx.chat?.type !== 'private') {
     await ctx.answerCbQuery('Gold Drop sirf private chat mein chalayein.', { show_alert: true }).catch(() => {});
@@ -1880,22 +1753,21 @@ bot.action(/^gold_drop_start_(hermes|hathi|chauhan)$/, async (ctx) => {
     await ctx.answerCbQuery('Ek run pehle se chal raha hai.', { show_alert: true }).catch(() => {});
     return;
   }
-  const source = ctx.match[1];
   await ctx.answerCbQuery().catch(() => {});
   await ctx.editMessageText(section('🎯 Gold Drop target', [
     'Kitne reward SMS chahiye? Target poora hote hi run rukega.',
     'Har entry ke liye offer ki eligibility aur terms follow karein.',
   ].join('\n')), kb([
-    [1, 5, 10, 25].map(n => ({ text: String(n), callback_data: `gold_drop_go_${source}_${n}` })),
-    [{ text: '✏️ Custom target', callback_data: `gold_drop_custom_${source}` }],
+    [1, 5, 10, 25].map(n => ({ text: String(n), callback_data: `gold_drop_go_${n}` })),
+    [{ text: '✏️ Custom target', callback_data: 'gold_drop_custom' }],
     [{ text: '↩️ Back', callback_data: 'gold_drop_offer' }],
   ])).catch(() => {});
 });
 
-bot.action(/^gold_drop_custom_(hermes|hathi|chauhan)$/, async (ctx) => {
+bot.action('gold_drop_custom', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (ctx.chat?.type !== 'private') return ctx.answerCbQuery('Private chat mein chunein.', { show_alert: true }).catch(() => {});
-  pending.set(String(ctx.from.id), { action: 'gold_drop_target', source: ctx.match[1] });
+  pending.set(String(ctx.from.id), { action: 'gold_drop_target' });
   await ctx.answerCbQuery().catch(() => {});
   await ctx.editMessageText('🎯 Gold Drop target bhejein: 1 se 100 tak ka number.', kb([
     [{ text: '↩️ Cancel', callback_data: 'gold_drop_offer' }],
@@ -1912,10 +1784,10 @@ bot.action('gold_drop_stop', async (ctx) => {
   await ctx.answerCbQuery('Stop requested; current safe step ke baad rukega.').catch(() => {});
 });
 
-// 🔗 Gold Drop bot (@rajafuckbot) ko OTP bot se jodna — PURA AUTO: number
-// OTP bot se khud leh, @rajafuckbot pe khud bhej, 3x claims khud chale,
-// OTP khud type ho. Pehle source chuno (Hermes/Hathi/HardXotp), phir kitne
-// numbers process karni hain (target).
+// 🔗 Gold Drop bot (@rajafuckbot) se jodna — PURA AUTO: number Firebase
+// pool se khud aayega, @rajafuckbot pe khud bhej jayega, 3x claims khud
+// chalenge, OTP khud type ho. Pehle kitne numbers process karni hain
+// (target) chuno.
 bot.action('gold_drop_bridge_open', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (ctx.chat?.type !== 'private') {
@@ -1932,67 +1804,48 @@ bot.action('gold_drop_bridge_open', async (ctx) => {
   }
   await ctx.answerCbQuery().catch(() => {});
   await ctx.reply(section('🔗 Gold Drop Bridge — @rajafuckbot (Auto)', [
-    'Swiggy waisa fully-auto: number OTP bot se khud aayega, @rajafuckbot pe khud bhej jayega, claim 1→2→3 aur OTP sab khud.',
+    'Swiggy waisa fully-auto: number Firebase pool se khud aayega, @rajafuckbot pe khud bhej jayega, claim 1→2→3 aur OTP sab khud.',
     'Kisi bhi number/OTP copy-paste nahi karna.',
-    'OTP bot chunein (number + OTP wahi se aayega):',
+    'Kitne numbers process karni hain? Har number ke liye claim 1→2→3 khud chalega.',
   ].join('\n')), kb([
-    [{ text: '📨 Hermes', callback_data: 'gold_drop_bridge_source_hermes' }, { text: '🐘 Hathi', callback_data: 'gold_drop_bridge_source_hathi' }],
-    [{ text: '🔐 HardXotp', callback_data: 'gold_drop_bridge_source_chauhan' }],
+    [1, 5, 10, 25].map(n => ({ text: String(n), callback_data: `gold_drop_bridge_go_${n}` })),
+    [{ text: '✏️ Custom target', callback_data: 'gold_drop_bridge_custom' }],
     [{ text: '↩️ Back', callback_data: 'gold_drop_offer' }],
     [{ text: '🏠 Home', callback_data: 'ap_home' }],
   ])).catch(() => {});
 });
 
-bot.action(/^gold_drop_bridge_source_(hermes|hathi|chauhan)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  if (ctx.chat?.type !== 'private') return ctx.answerCbQuery('Private chat mein chunein.', { show_alert: true }).catch(() => {});
-  if (goldDropRunning || isAutopilotRunning()) return ctx.answerCbQuery('Ek run pehle se chal raha hai.', { show_alert: true }).catch(() => {});
-  if (!telegramOtp.isTelegramOtpConfigured()) return ctx.answerCbQuery('Pehle Telegram OTP account configure karein.', { show_alert: true }).catch(() => {});
-  pending.set(String(ctx.from.id), { action: 'gold_drop_bridge_run', source: ctx.match[1] });
-  await ctx.answerCbQuery().catch(() => {});
-  await ctx.reply(section('🎯 Gold Drop Bridge — Auto target', [
-    'Kitne numbers process karni hain? Har number ke liye claim 1→2→3 khud chalega.',
-    'Ek number ka claim fail ho to wahi number chhod kar agla number turant chalega.',
-  ].join('\n')), kb([
-    [1, 5, 10, 25].map(n => ({ text: String(n), callback_data: `gold_drop_bridge_go_${ctx.match[1]}_${n}` })),
-    [{ text: '✏️ Custom target', callback_data: `gold_drop_bridge_custom_${ctx.match[1]}` }],
-    [{ text: '↩️ Back', callback_data: 'gold_drop_bridge_open' }],
-  ])).catch(() => {});
-});
-
-bot.action(/^gold_drop_bridge_go_(hermes|hathi|chauhan)_(\d+)$/, async (ctx) => {
+bot.action(/^gold_drop_bridge_go_(\d+)$/, async (ctx) => {
   if (!(await gate(ctx))) return;
   if (ctx.chat?.type !== 'private') return ctx.answerCbQuery('Private chat mein chunein.', { show_alert: true }).catch(() => {});
   if (goldDropRunning || isAutopilotRunning()) return ctx.answerCbQuery('Ek run pehle se chal raha hai.', { show_alert: true }).catch(() => {});
   if (!telegramOtp.isTelegramOtpConfigured()) return ctx.answerCbQuery('Pehle Telegram OTP account configure karein.', { show_alert: true }).catch(() => {});
   pending.delete(String(ctx.from.id));
   await ctx.answerCbQuery().catch(() => {});
-  const source = ctx.match[1];
-  const target = Number(ctx.match[2]);
+  const target = Number(ctx.match[1]);
   const card = await ctx.reply('🤖 @rajafuckbot auto claim shuru ho raha hai…', kb([[{ text: '⏹ STOP', callback_data: 'gold_drop_stop' }]])).catch(() => null);
-  await startGoldDropBridgeAuto(ctx, source, target, card?.message_id).catch(error => {
+  await startGoldDropBridgeAuto(ctx, target, card?.message_id).catch(error => {
     console.error('[GoldDropBridge] auto run error:', error?.stack || error);
   });
 });
 
-bot.action(/^gold_drop_bridge_custom_(hermes|hathi|chauhan)$/, async (ctx) => {
+bot.action('gold_drop_bridge_custom', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (ctx.chat?.type !== 'private') return ctx.answerCbQuery('Private chat mein chunein.', { show_alert: true }).catch(() => {});
-  pending.set(String(ctx.from.id), { action: 'gold_drop_bridge_target', source: ctx.match[1] });
+  pending.set(String(ctx.from.id), { action: 'gold_drop_bridge_target' });
   await ctx.answerCbQuery().catch(() => {});
   await ctx.reply('🎯 Auto target bhejo: 1 se 100 tak ka number.', kb([
     [{ text: '↩️ Cancel', callback_data: 'gold_drop_bridge_open' }],
   ])).catch(() => {});
 });
 
-async function startGoldDropBridgeAuto(ctx, source, target, cardMessageId) {
+async function startGoldDropBridgeAuto(ctx, target, cardMessageId) {
   if (goldDropRunning || isAutopilotRunning()) throw new Error('Ek run pehle se chal raha hai.');
   if (!telegramOtp.isTelegramOtpConfigured()) throw new Error('Pehle Telegram OTP account configure karein.');
   if (!Number.isInteger(target) || target < 1 || target > 100) throw new Error('Target 1 se 100 ke beech hona chahiye.');
-  const run = { owner: String(ctx.from.id), chatId: ctx.chat.id, source, target, count: 0, stop: false, stage: 'Shuru ho raha hai', phone: '', claims: 0, rewards: 0 };
+  const run = { owner: String(ctx.from.id), chatId: ctx.chat.id, target, count: 0, stop: false, stage: 'Shuru ho raha hai', phone: '', claims: 0, rewards: 0 };
   goldDropRunning = true;
   goldDropRun = run;
-  const previousProfile = telegramOtp.getActiveOtpBotProfile().id;
   const render = async (html, finished = false) => {
     run.stage = html;
     await ctx.telegram.editMessageText(run.chatId, cardMessageId, undefined, html, kb(
@@ -2003,47 +1856,31 @@ async function startGoldDropBridgeAuto(ctx, source, target, cardMessageId) {
     });
   };
   const checkStop = () => { if (run.stop) throw new Error('STOP requested'); };
-  // OTP provider — number-pipeline waisa hi: watermark pehle se diya, phir
-  // OTP bot chat me refresh dabate hue 6-digit code ka intezaar.
+  // OTP provider — Firebase pool: baseline snapshot ke baad 6-digit code ka
+  // intezaar (Swiggy sender ko chhod kar).
   const makeOtpProvider = (phone) => async (otpCtx = {}) => {
     if (run.stop) return { code: '', aborted: true };
-    let baseline = otpCtx?.watermark || null;
-    if (!baseline) {
-      try { baseline = await telegramOtp.captureTelegramOtpWatermark(phone); } catch {
-        try { baseline = await telegramOtp.snapshotTelegramOtpState(phone); } catch {}
-      }
-    }
-    return telegramOtp.waitForTelegramOtpCode(phone, {
-      waitMs: 0,
+    return waitForFirebaseOtpCode(phone, {
+      baseline: otpCtx?.watermark || null,
       timeoutMs: 30_000,
-      refreshMs: 1_000,
-      acceptAnyAfterMs: 0,
-      baseline,
       shouldAbort: () => run.stop,
-      candidateFilter: candidate => /^\d{6}$/.test(candidate.parsed.code)
-        && !/swiggy|swgtns/i.test(`${candidate.parsed.sender || ''} ${telegramOtp.telegramMessageText(candidate.message)}`),
     });
   };
   try {
-    telegramOtp.setActiveOtpBotProfile(source);
     await render(section('🤖 Gold Drop Bridge — Auto', [
-      field('OTP bot', source.toUpperCase()),
+      field('Source', 'Firebase pool'),
       field('Target', `${target} numbers`),
       field('Status', 'Shuru ho raha hai…'),
     ].join('\n')));
     const result = await goldDropBridge.runGoldDropAutoClaims({
       target,
-      // 1) number OTP bot se auto-fetch (Swiggy pipeline waisa hi).
-      getNextNumber: ({ excludePhones, shouldAbort }) => telegramOtp.getNextTelegramNumber({
-        forceNew: excludePhones.length > 0,
-        excludePhones,
-        shouldAbort,
-      }),
+      // 1) number Firebase pool se auto-fetch.
+      getNextNumber: ({ excludePhones }) => getNextFirebasePoolNumber(excludePhones || []),
       // 2) us number ka 3x claim @rajafuckbot par khud chalo.
       runClaim: (phone, { report, shouldAbort }) => goldDropBridge.runGoldDropManualClaim({
         phone,
         otpProvider: makeOtpProvider(phone),
-        otpWatermark: () => telegramOtp.captureTelegramOtpWatermark(phone).catch(() => null),
+        otpWatermark: () => snapshotSeenOtpState(phone),
         report,
         shouldAbort,
       }),
@@ -2056,7 +1893,7 @@ async function startGoldDropBridgeAuto(ctx, source, target, cardMessageId) {
     run.rewards = result?.rewardsTotal || 0;
     if (result?.ok) {
       await ctx.telegram.sendMessage(run.chatId, section('✅ Gold Drop Bridge — Auto Khatam', [
-        `📨 <b>${esc(source.toUpperCase())}</b> · @rajafuckbot`,
+        `🔥 <b>Firebase pool</b> · @rajafuckbot`,
         `📊 Numbers processed: <b>${result.processed}/${result.target}</b>`,
         `✅ Claims completed: <b>${result.claimsTotal}</b>`,
         `🎁 Rewards won: <b>${result.rewardsTotal}</b>`,
@@ -2071,7 +1908,7 @@ async function startGoldDropBridgeAuto(ctx, source, target, cardMessageId) {
       await render(section('⚠️ Gold Drop Bridge — Ruka', [
         field('Processed', String(result?.processed || 0)),
         field('Reason', esc(String(result?.lastError || 'unknown error').slice(0, 160))),
-        'OTP bot se valid number na milne ya error ke baad ruka — dobara shuru karein.',
+        'Firebase pool se valid number na milne ya error ke baad ruka — dobara shuru karein.',
       ].join('\n')), true);
     }
   } catch (error) {
@@ -2079,18 +1916,15 @@ async function startGoldDropBridgeAuto(ctx, source, target, cardMessageId) {
       field('Error', esc(String(error?.message || 'Unknown error').slice(0, 180))),
     ].join('\n')), true).catch(() => {});
   } finally {
-    telegramOtp.resetActiveOtpBotProfile();
-    telegramOtp.setActiveOtpBotProfile(previousProfile);
     goldDropRun = null;
     goldDropRunning = false;
   }
 }
 
-// 🤖 Gold Drop AI bot (@GoldDropAi — "It's ✌️ Life") ko OTP bot se jodna —
-// PURA AUTO: number OTP bot se khud leh, @GoldDropAi pe khud bhej, OTP khud
-// type ho, ek number khatam to agla. Pehle source chuno (Hermes/Hathi/
-// HardXotp), phir turant shuru — koi target nahi, bas number count, STOP
-// pe hi rukna (owner rule).
+// 🤖 Gold Drop AI bot (@GoldDropAi — "It's ✌️ Life") se jodna — PURA AUTO:
+// number Firebase pool se khud aayega, @GoldDropAi pe khud bhej jayega, OTP
+// khud type ho, ek number khatam to agla. Start dabate hi turant shuru —
+// koi target nahi, bas number count, STOP pe hi rukna (owner rule).
 bot.action('golddropai_bridge_open', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (ctx.chat?.type !== 'private') {
@@ -2107,74 +1941,42 @@ bot.action('golddropai_bridge_open', async (ctx) => {
   }
   await ctx.answerCbQuery().catch(() => {});
   await ctx.reply(section('🤖 Gold Drop AI Bridge — @GoldDropAi (Auto)', [
-    'Swiggy waisa fully-auto: number OTP bot se khud aayega, @GoldDropAi pe khud bhej jayega, OTP khud type ho jayega.',
+    'Swiggy waisa fully-auto: number Firebase pool se khud aayega, @GoldDropAi pe khud bhej jayega, OTP khud type ho jayega.',
     'Har number ke liye: CLAIM REWARD → number → OTP → result — ek number khatam ho to agla number turant.',
     'Kisi bhi number/OTP copy-paste nahi karna.',
-    'OTP bot chunein (number + OTP wahi se aayega):',
   ].join('\n')), kb([
-    [{ text: '📨 Hermes', callback_data: 'golddropai_bridge_source_hermes' }, { text: '🐘 Hathi', callback_data: 'golddropai_bridge_source_hathi' }],
-    [{ text: '🔐 HardXotp', callback_data: 'golddropai_bridge_source_chauhan' }],
+    [{ text: '▶️ Auto claim shuru karo', callback_data: 'golddropai_bridge_start', style: 'success' }],
     [{ text: '↩️ Back', callback_data: 'gold_drop_offer' }],
     [{ text: '🏠 Home', callback_data: 'ap_home' }],
   ])).catch(() => {});
 });
 
-bot.action(/^golddropai_bridge_source_(hermes|hathi|chauhan)$/, async (ctx) => {
+bot.action('golddropai_bridge_start', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (ctx.chat?.type !== 'private') return ctx.answerCbQuery('Private chat mein chunein.', { show_alert: true }).catch(() => {});
   if (goldDropRunning || isAutopilotRunning()) return ctx.answerCbQuery('Ek run pehle se chal raha hai.', { show_alert: true }).catch(() => {});
   if (!telegramOtp.isTelegramOtpConfigured()) return ctx.answerCbQuery('Pehle Telegram OTP account configure karein.', { show_alert: true }).catch(() => {});
-  // 🛑 Owner rule: ek target/cap nahi poocha jata. Source chune ke baad
-  // turant auto run shuru — bas number count chalega, STOP pe hi rukna.
+  // 🛑 Owner rule: ek target/cap nahi poocha jata. Start dabate hi turant
+  // auto run shuru — bas number count chalega, STOP pe hi rukna.
   pending.delete(String(ctx.from.id));
   await ctx.answerCbQuery().catch(() => {});
   const card = await ctx.reply('🧬 @GoldDropAi auto claim shuru ho raha hai…', kb([[{ text: '⏹ STOP', callback_data: 'gold_drop_stop' }]])).catch(() => null);
-  await startGoldDropAiBridgeAuto(ctx, ctx.match[1], card?.message_id).catch(error => {
+  await startGoldDropAiBridgeAuto(ctx, card?.message_id).catch(error => {
     console.error('[GoldDropAiBridge] auto run error:', error?.stack || error);
   });
 });
 
-// NOTE: Target picker / success cap picker REMOVED — owner rule ke mutabik
-// koi target count nahi poocha jata, bas number count chalega aur STOP pe
-// hi run rukega. Source chune ke baad directly startGoldDropAiBridgeAuto
-// chalta hai (opar).
+// NOTE: Target/cap picker REMOVED — owner rule: koi target count nahi
+// poocha jata, bas number count chalega aur STOP pe hi run rukega.
+// Start dabate hi directly startGoldDropAiBridgeAuto chalta hai (opar).
 
-// RETIRED — owner rule: cap nahi poocha, cap sirf display-purposes ka hai.
-async function showGoldDropAiCapPicker(ctx, source, target) {
-  await ctx.reply(section('🛑 Gold Drop AI Bridge — Success cap', [
-    `Target: <b>${target} numbers</b>.`,
-    'Successful claims itne ho jaye to batch khud ruke gi (fail hone se cap nahi badhega).',
-    'Cap chunein:',
-  ].join('\n')), kb([
-    [{ text: '✅ Nahi rukhna', callback_data: `golddropai_bridge_cap_${source}_none` }, { text: '100', callback_data: `golddropai_bridge_cap_${source}_100` }],
-    [{ text: '500', callback_data: `golddropai_bridge_cap_${source}_500` }, { text: '1000', callback_data: `golddropai_bridge_cap_${source}_1000` }],
-    [{ text: '5000', callback_data: `golddropai_bridge_cap_${source}_5000` }, { text: '✏️ Custom cap', callback_data: `golddropai_bridge_capcustom_${source}` }],
-    [{ text: '↡️ Back', callback_data: 'golddropai_bridge_open' }],
-  ])).catch(() => {});
-}
-
-// RETIRED — target/cap buttons ab nahi dikhaye jaate (owner rule).
-bot.action(/^golddropai_bridge_go_(hermes|hathi|chauhan)_(\d+)$/, async (ctx) => {
-  await ctx.answerCbQuery('Target picker ab available nahi (owner rule).', { show_alert: true }).catch(() => {});
-});
-bot.action(/^golddropai_bridge_cap_(hermes|hathi|chauhan)_(none|100|500|1000|5000)$/, async (ctx) => {
-  await ctx.answerCbQuery('Cap picker ab available nahi (owner rule).', { show_alert: true }).catch(() => {});
-});
-bot.action(/^golddropai_bridge_capcustom_(hermes|hathi|chauhan)$/, async (ctx) => {
-  await ctx.answerCbQuery('Cap picker ab available nahi (owner rule).', { show_alert: true }).catch(() => {});
-});
-bot.action(/^golddropai_bridge_custom_(hermes|hathi|chauhan)$/, async (ctx) => {
-  await ctx.answerCbQuery('Target picker ab available nahi (owner rule).', { show_alert: true }).catch(() => {});
-});
-
-async function startGoldDropAiBridgeAuto(ctx, source, cardMessageId) {
+async function startGoldDropAiBridgeAuto(ctx, cardMessageId) {
   if (goldDropRunning || isAutopilotRunning()) throw new Error('Ek run pehle se chal raha hai.');
   if (!telegramOtp.isTelegramOtpConfigured()) throw new Error('Pehle Telegram OTP account configure karein.');
   // 🛑 Owner rule: koi target/cap nahi. Bas number count chalega, STOP pe hi rukna.
-  const run = { owner: String(ctx.from.id), chatId: ctx.chat.id, source, count: 0, stop: false, stage: 'Shuru ho raha hai', phone: '', claims: 0, rewards: 0 };
+  const run = { owner: String(ctx.from.id), chatId: ctx.chat.id, count: 0, stop: false, stage: 'Shuru ho raha hai', phone: '', claims: 0, rewards: 0 };
   goldDropRunning = true;
   goldDropRun = run;
-  const previousProfile = telegramOtp.getActiveOtpBotProfile().id;
   const render = async (html, finished = false) => {
     run.stage = html;
     await ctx.telegram.editMessageText(run.chatId, cardMessageId, undefined, html, kb(
@@ -2185,45 +1987,29 @@ async function startGoldDropAiBridgeAuto(ctx, source, cardMessageId) {
     });
   };
   const checkStop = () => { if (run.stop) throw new Error('STOP requested'); };
-  // OTP provider — number-pipeline waisa hi: watermark pehle se diya, phir
-  // OTP bot chat me refresh dabate hue 6-digit code ka intezaar.
+  // OTP provider — Firebase pool: baseline snapshot ke baad 6-digit code ka
+  // intezaar (Swiggy sender ko chhod kar).
   const makeOtpProvider = (phone) => async (otpCtx = {}) => {
     if (run.stop) return { code: '', aborted: true };
-    let baseline = otpCtx?.watermark || null;
-    if (!baseline) {
-      try { baseline = await telegramOtp.captureTelegramOtpWatermark(phone); } catch {
-        try { baseline = await telegramOtp.snapshotTelegramOtpState(phone); } catch {}
-      }
-    }
-    return telegramOtp.waitForTelegramOtpCode(phone, {
-      waitMs: 0,
+    return waitForFirebaseOtpCode(phone, {
+      baseline: otpCtx?.watermark || null,
       timeoutMs: 30_000,
-      refreshMs: 1_000,
-      acceptAnyAfterMs: 0,
-      baseline,
       shouldAbort: () => run.stop,
-      candidateFilter: candidate => /^\d{6}$/.test(candidate.parsed.code)
-        && !/swiggy|swgtns/i.test(`${candidate.parsed.sender || ''} ${telegramOtp.telegramMessageText(candidate.message)}`),
     });
   };
   try {
-    telegramOtp.setActiveOtpBotProfile(source);
     await render(section('🤖 Gold Drop AI Bridge — Auto', [
-      field('OTP bot', source.toUpperCase()),
+      field('Source', 'Firebase pool'),
       field('Status', 'Shuru ho raha hai…'),
     ].filter(Boolean).join('\n')));
     const result = await goldDropAiBridge.runGoldDropAiAutoClaims({
-      // 1) number OTP bot se auto-fetch (Swiggy pipeline waisa hi).
-      getNextNumber: ({ excludePhones, shouldAbort }) => telegramOtp.getNextTelegramNumber({
-        forceNew: excludePhones.length > 0,
-        excludePhones,
-        shouldAbort,
-      }),
+      // 1) number Firebase pool se auto-fetch.
+      getNextNumber: ({ excludePhones }) => getNextFirebasePoolNumber(excludePhones || []),
       // 2) us number ka claim @GoldDropAi par khud chalo.
       runClaim: (phone, { report, shouldAbort }) => goldDropAiBridge.runGoldDropAiClaim({
         phone,
         otpProvider: makeOtpProvider(phone),
-        otpWatermark: () => telegramOtp.captureTelegramOtpWatermark(phone).catch(() => null),
+        otpWatermark: () => snapshotSeenOtpState(phone),
         report,
         shouldAbort,
       }),
@@ -2236,7 +2022,7 @@ async function startGoldDropAiBridgeAuto(ctx, source, cardMessageId) {
     run.rewards = result?.rewardsTotal || 0;
     if (result?.ok) {
       await ctx.telegram.sendMessage(run.chatId, section('✅ Gold Drop AI Bridge — Auto Khatam', [
-        `📨 <b>${esc(source.toUpperCase())}</b> · @GoldDropAi`,
+        `🔥 <b>Firebase pool</b> · @GoldDropAi`,
         `📊 Numbers processed: <b>${result.processed}</b>`,
         `✅ Claims completed: <b>${result.claimsTotal}</b>`,
         `🎁 Rewards won: <b>${result.rewardsTotal}</b>`,
@@ -2250,9 +2036,9 @@ async function startGoldDropAiBridgeAuto(ctx, source, cardMessageId) {
       ].filter(Boolean).join('\n')), true);
     } else {
       await render(section('⚠️ Gold Drop AI Bridge — Ruka', [
-        field('Processed', `${result?.processed || 0}/${target}`),
+        field('Processed', String(result?.processed || 0)),
         field('Reason', esc(String(result?.lastError || 'unknown error').slice(0, 160))),
-        'OTP bot se valid number na milne ya error ke baad ruka — dobara shuru karein.',
+        'Firebase pool se valid number na milne ya error ke baad ruka — dobara shuru karein.',
       ].join('\n')), true);
     }
   } catch (error) {
@@ -2260,25 +2046,22 @@ async function startGoldDropAiBridgeAuto(ctx, source, cardMessageId) {
       field('Error', esc(String(error?.message || 'Unknown error').slice(0, 180))),
     ].join('\n')), true).catch(() => {});
   } finally {
-    telegramOtp.resetActiveOtpBotProfile();
-    telegramOtp.setActiveOtpBotProfile(previousProfile);
     goldDropRun = null;
     goldDropRunning = false;
   }
 }
 
-async function startGoldDropRun(ctx, source, target, cardMessageId) {
+async function startGoldDropRun(ctx, target, cardMessageId) {
   if (goldDropRunning || isAutopilotRunning()) throw new Error('Ek run pehle se chal raha hai.');
-  if (!telegramOtp.isTelegramOtpConfigured()) throw new Error('Pehle Telegram OTP account configure karein.');
+  if (!isFirebaseConfigured()) throw new Error('Firebase configure nahi hai.');
   if (!Number.isInteger(target) || target < 1 || target > 100) throw new Error('Target 1 se 100 ke beech hona chahiye.');
-  const run = { owner: String(ctx.from.id), chatId: ctx.chat.id, source, target, count: 0, stop: false, stage: 'Shuru ho raha hai', phone: '', codes: new Set(), exhaustedPhones: new Set() };
+  const run = { owner: String(ctx.from.id), chatId: ctx.chat.id, target, count: 0, stop: false, stage: 'Shuru ho raha hai', phone: '', codes: new Set(), exhaustedPhones: new Set() };
   goldDropRunning = true;
   goldDropRun = run;
-  const previousProfile = telegramOtp.getActiveOtpBotProfile().id;
   const render = async (stage, finished = false, securityCheck = false) => {
     run.stage = stage;
     const text = section('🟡 Gold Drop', [
-      field('Source', source.toUpperCase()),
+      field('Source', 'Firebase pool'),
       field('Reward SMS', `${run.count} / ${target}`),
       field('Number', run.phone || '—'),
       field('Status', stage),
@@ -2305,20 +2088,15 @@ async function startGoldDropRun(ctx, source, target, cardMessageId) {
     onStatus: text => render(text).catch(() => {}),
   });
   try {
-    telegramOtp.setActiveOtpBotProfile(source);
     const image = await readFile(new URL('./assets/gold-drop-pack.jpg', import.meta.url));
     while (run.count < target && !run.stop) {
       run.phone = '';
-      await render('OTP bot se number le raha hoon');
-      const entry = await telegramOtp.getNextTelegramNumber({
-        forceNew: run.exhaustedPhones.size > 0,
-        excludePhones: [...run.exhaustedPhones],
-        shouldAbort: () => run.stop,
-      });
+      await render('Firebase pool se number le raha hoon');
+      const entry = await getNextFirebasePoolNumber([...run.exhaustedPhones]);
       checkStop();
       const phone = String(entry?.phone || '').replace(/\D/g, '').slice(-10);
-      if (!/^[6789]\d{9}$/.test(phone)) throw new Error('OTP bot se valid mobile nahi mila');
-      if (run.exhaustedPhones.has(phone)) throw new Error('OTP bot ne exhausted number dobara diya');
+      if (!/^[6789]\d{9}$/.test(phone)) throw new Error('Firebase pool se valid mobile nahi mila');
+      if (run.exhaustedPhones.has(phone)) throw new Error('Firebase pool ne exhausted number dobara diya');
       run.phone = phone;
       // Never reuse any number in this run, including successful or timed-out entries.
       run.exhaustedPhones.add(phone);
@@ -2329,16 +2107,14 @@ async function startGoldDropRun(ctx, source, target, cardMessageId) {
         await driver.bootstrap();
       } catch (error) {
         if (!isGoldDropDailyOtpLimit(error)) throw error;
-        telegramOtp.discardCurrentTelegramNumber(phone);
         checkStop();
         await render('OTP daily limit — next number');
         continue;
       }
-      const otpBaseline = await telegramOtp.captureTelegramOtpWatermark(phone);
-      if (otpBaseline.error) throw new Error('OTP inbox baseline nahi mil saka');
+      const otpBaseline = await snapshotSeenOtpState(phone);
       // Capture before registration: reward SMS can arrive on the edited card
       // before verifyOtp returns (or even before its verification call).
-      const rewardBaseline = await telegramOtp.captureTelegramMessageBaseline();
+      const rewardBaseline = (await fetchOtpCandidates(phone).catch(() => [])).map((c) => c.body || '').filter(Boolean);
       checkStop();
       goldDropApiStep = 'registration';
       const email = goldDropEmailForMobile('itsnoob012@gmail.com', phone);
@@ -2347,31 +2123,27 @@ async function startGoldDropRun(ctx, source, target, cardMessageId) {
       } catch (error) {
         if (!isGoldDropDailyOtpLimit(error)) throw error;
         run.exhaustedPhones.add(phone);
-        telegramOtp.discardCurrentTelegramNumber(phone);
         checkStop();
         await render('OTP daily limit — next number');
         continue;
       }
       checkStop();
       await render('OTP ke liye refresh');
-      const otp = await telegramOtp.waitForTelegramOtpCode(phone, {
-        baseline: otpBaseline, timeoutMs: 30000, acceptAnyAfterMs: 0, shouldAbort: () => run.stop,
-        candidateFilter: candidate => /^\d{6}$/.test(candidate.parsed.code) && !/swiggy|swgtns/i.test(`${candidate.parsed.sender || ''} ${telegramOtp.telegramMessageText(candidate.message)}`),
+      const otp = await waitForFirebaseOtpCode(phone, {
+        baseline: otpBaseline, timeoutMs: 30000, shouldAbort: () => run.stop,
       });
       checkStop();
       if (!otp.code) {
-        // A normal inbox timeout skips this number; provider failures stay visible.
-        if (otp.error && !/^OTP bot chat me \d+s tak code nahi mila/i.test(otp.error)) throw new Error(otp.error);
-        // A reward SMS might have replaced the OTP on the same edited card.
-        const earlyReward = await telegramOtp.waitForGoldDropReward(phone, { baseline: rewardBaseline, deliveredCodes: run.codes, timeoutMs: 0 });
+        // Firebase inbox me 30s tak OTP na aaye to number skip — reward SMS
+        // phir bhi check karo (OTP ke bina bhi reward aa sakta hai).
+        const earlyReward = await waitForFirebaseGoldDropReward(phone, { baseline: rewardBaseline, deliveredCodes: run.codes, timeoutMs: 0 });
         if (earlyReward) {
           await ctx.telegram.sendMessage(run.chatId, earlyReward.sms);
           run.codes.add(earlyReward.code);
           run.count++;
           await render('Reward SMS bheja');
         } else {
-          telegramOtp.discardCurrentTelegramNumber(phone);
-          await render('OTP nahi mila — next number');
+            await render('OTP nahi mila — next number');
         }
         continue;
       }
@@ -2388,14 +2160,12 @@ async function startGoldDropRun(ctx, source, target, cardMessageId) {
       // Scan even after a known verification rejection: the reward may already
       // be on the card. A rejected OTP doesn't trigger a new refresh wait.
       await render(otpRejected ? 'OTP reject — reward inbox check' : 'Reward SMS ke liye 7 second refresh');
-      const reward = await telegramOtp.waitForGoldDropReward(phone, { baseline: rewardBaseline, deliveredCodes: run.codes, timeoutMs: otpRejected ? 0 : 7000 });
+      const reward = await waitForFirebaseGoldDropReward(phone, { baseline: rewardBaseline, deliveredCodes: run.codes, timeoutMs: otpRejected ? 0 : 7000 });
       if (!reward) {
-        telegramOtp.discardCurrentTelegramNumber(phone);
         await render('Reward SMS nahi mila — next number');
         continue;
       }
       if (run.codes.has(reward.code)) {
-        telegramOtp.discardCurrentTelegramNumber(phone);
         await render('Duplicate reward SMS — next number');
         continue;
       }
@@ -2413,34 +2183,31 @@ async function startGoldDropRun(ctx, source, target, cardMessageId) {
       : `⚠️ Ruka: ${String(error?.message || 'Unknown error').slice(0, 160)}`;
     await render(status, true, securityCheck);
   } finally {
-    telegramOtp.resetActiveOtpBotProfile();
-    telegramOtp.setActiveOtpBotProfile(previousProfile);
     goldDropRun = null;
     goldDropRunning = false;
   }
 }
 
-bot.action(/^gold_drop_go_(hermes|hathi|chauhan)_(\d+)$/, async (ctx) => {
+bot.action(/^gold_drop_go_(\d+)$/, async (ctx) => {
   if (!(await gate(ctx))) return;
   if (ctx.chat?.type !== 'private') return ctx.answerCbQuery('Private chat mein chunein.', { show_alert: true }).catch(() => {});
   if (goldDropRunning || isAutopilotRunning()) return ctx.answerCbQuery('Ek run pehle se chal raha hai.', { show_alert: true }).catch(() => {});
-  if (!telegramOtp.isTelegramOtpConfigured()) return ctx.answerCbQuery('Pehle Telegram OTP account configure karein.', { show_alert: true }).catch(() => {});
-  const target = Number(ctx.match[2]);
+  if (!isFirebaseConfigured()) return ctx.answerCbQuery('Pehle Firebase configure karein (Settings → Firebase Sources).', { show_alert: true }).catch(() => {});
+  const target = Number(ctx.match[1]);
   if (!Number.isInteger(target) || target < 1 || target > 100) return ctx.answerCbQuery('Target 1–100 hona chahiye.', { show_alert: true }).catch(() => {});
-  const source = ctx.match[1];
   const cardId = ctx.callbackQuery.message.message_id;
   // startGoldDropRun sets the running flag synchronously, before the callback is acknowledged.
-  const task = startGoldDropRun(ctx, source, target, cardId);
+  const task = startGoldDropRun(ctx, target, cardId);
   await ctx.answerCbQuery('Gold Drop shuru').catch(() => {});
   task.catch(error => console.error('[GoldDrop] start:', error?.message || error));
 });
 
-// START → pehle source chuno (Hermes bot / HardXotp bot / Firebase).
+// START → pehle source chuno (number + OTP hamesha Firebase pool se).
 bot.action('ap_start', showStartSourcePicker);
 // Engine ke rows premium callback names bhi bhejta hai — same kaam, same handler
 bot.action('prem_batch_start', showStartSourcePicker);
 
-// 🌐 Toing Pro Web flow: Ask user to choose OTP bot (🐘 Hathi or 📨 Hermes)
+// 🌐 Toing Pro Web flow: Firebase pool se number + OTP, Toing Pro Web se account
 bot.action('ap_start_toing_pro', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (isAutopilotRunning()) {
@@ -2454,11 +2221,10 @@ bot.action('ap_start_toing_pro', async (ctx) => {
     '• OTP Gateway trigger',
     '• Auto OTP verify & Session export (.json)',
     '',
-    sub('Neeche apna Telegram OTP bot chunein jahan se number aur OTP claim karna hai:'),
+    sub('Number + OTP Firebase pool se aayenge.'),
   ].join('\n'));
   const rows = [
-    [{ text: '🐘 Hathi OTP Bot (@Hathi_otp_bot)', callback_data: 'ap_start_go_toing_hathi', style: 'success' }],
-    [{ text: '📨 Hermeshu OTP Bot (@HermeshuOTPROBOT)', callback_data: 'ap_start_go_toing_hermes', style: 'primary' }],
+    [{ text: '▶️ Firebase pool se start karo', callback_data: 'ap_start_go_toing_pro', style: 'success' }],
     [{ text: '↩️ Back', callback_data: 'ap_start' }],
   ];
   await ctx.editMessageText(text, kb(rows))
@@ -2466,7 +2232,7 @@ bot.action('ap_start_toing_pro', async (ctx) => {
 });
 
 // 🛒 Zepto Pro flow (storelex.store/zzbot): key check karo (na ho to capture),
-// phir Hathi/Hermes OTP bot chunne do.
+// phir Firebase pool se batch start karo.
 async function showZeptoProScreen(ctx) {
   if (isAutopilotRunning()) {
     await ctx.answerCbQuery('Pehle se chal raha hai!', { show_alert: true }).catch(() => {});
@@ -2483,13 +2249,12 @@ async function showZeptoProScreen(ctx) {
       ? '🔑 Access Key: <b>set ✅</b>'
       : '🔑 Access Key: <b>set nahi hai ⚠️</b> — pehle <b>🔑 Set Access Key</b> dabao aur apni zzbot key bhejo (key bot ke apne Telegram se milegi).',
     '',
-    ...(keySet ? [sub('Neeche apna Telegram OTP bot chunein jahan se number aur OTP claim karna hai:')] : []),
+    ...(keySet ? [sub('Number + OTP Firebase pool se aayenge.')] : []),
   ];
   const rows = [
     [{ text: keySet ? '🔑 Zepto Key (set ✅)' : '🔑 Set Access Key', callback_data: 'ap_zepto_key', style: keySet ? 'success' : 'danger' }],
     ...(keySet ? [
-      [{ text: '🐘 Hathi OTP Bot (@Hathi_otp_bot)', callback_data: 'ap_start_go_zepto_hathi', style: 'success' }],
-      [{ text: '📨 Hermeshu OTP Bot (@HermeshuOTPROBOT)', callback_data: 'ap_start_go_zepto_hermes', style: 'primary' }],
+      [{ text: '▶️ Firebase pool se start karo', callback_data: 'ap_start_go_zepto_pro', style: 'success' }],
     ] : []),
     [{ text: '↩️ Back', callback_data: 'ap_start' }],
   ];
@@ -2499,7 +2264,7 @@ async function showZeptoProScreen(ctx) {
 }
 
 // 🍔 Swiggy Pro flow (storelex.store/swiggy_web): key check karo (na ho to capture),
-// phir Hathi/Hermes OTP bot chunne do. Registered number = fauran skip.
+// phir Firebase pool se batch start karo. Registered number = fauran skip.
 async function showSwiggyProScreen(ctx) {
   if (isAutopilotRunning()) {
     await ctx.answerCbQuery('Pehle se chal raha hai!', { show_alert: true }).catch(() => {});
@@ -2516,13 +2281,12 @@ async function showSwiggyProScreen(ctx) {
       ? '🔑 Access Key: <b>set ✅</b>'
       : '🔑 Access Key: <b>set nahi hai ⚠️</b> — pehle <b>🔑 Set Access Key</b> dabao aur apni SWG- key bhejo (key Swiggy Pro ke apne Telegram bot se milegi).',
     '',
-    ...(keySet ? [sub('Neeche apna Telegram OTP bot chunein jahan se number aur OTP claim karna hai:')] : []),
+    ...(keySet ? [sub('Number + OTP Firebase pool se aayenge.')] : []),
   ];
   const rows = [
     [{ text: keySet ? '🔑 Swiggy Key (set ✅)' : '🔑 Set Access Key', callback_data: 'ap_swiggy_key', style: keySet ? 'success' : 'danger' }],
     ...(keySet ? [
-      [{ text: '🐘 Hathi OTP Bot (@Hathi_otp_bot)', callback_data: 'ap_start_go_swiggy_hathi', style: 'success' }],
-      [{ text: '📨 Hermeshu OTP Bot (@HermeshuOTPROBOT)', callback_data: 'ap_start_go_swiggy_hermes', style: 'primary' }],
+      [{ text: '▶️ Firebase pool se start karo', callback_data: 'ap_start_go_swiggy_pro', style: 'success' }],
     ] : []),
     [{ text: '↩️ Back', callback_data: 'ap_start' }],
   ];
@@ -2532,7 +2296,7 @@ async function showSwiggyProScreen(ctx) {
 }
 
 // ⚡ Blinkit Pro flow (storelex.store/webapp): key check karo (na ho to capture),
-// phir Hathi/Hermes OTP bot chunne do.
+// phir Firebase pool se batch start karo.
 async function showBlinkitProScreen(ctx) {
   if (isAutopilotRunning()) {
     await ctx.answerCbQuery('Pehle se chal raha hai!', { show_alert: true }).catch(() => {});
@@ -2549,13 +2313,12 @@ async function showBlinkitProScreen(ctx) {
       ? '🔑 Access Key: <b>set ✅</b>'
       : '🔑 Access Key: <b>set nahi hai ⚠️</b> — pehle <b>🔑 Set Access Key</b> dabao aur apni BLKP key bhejo (key Blinkit Pro ke apne Telegram bot / mini app se milegi).',
     '',
-    ...(keySet ? [sub('Neeche apna Telegram OTP bot chunein jahan se number aur OTP claim karna hai:')] : []),
+    ...(keySet ? [sub('Number + OTP Firebase pool se aayenge.')] : []),
   ];
   const rows = [
     [{ text: keySet ? '🔑 Blinkit Key (set ✅)' : '🔑 Set Access Key', callback_data: 'ap_blinkit_key', style: keySet ? 'success' : 'danger' }],
     ...(keySet ? [
-      [{ text: '🐘 Hathi OTP Bot (@Hathi_otp_bot)', callback_data: 'ap_start_go_blinkit_hathi', style: 'success' }],
-      [{ text: '📨 Hermeshu OTP Bot (@HermeshuOTPROBOT)', callback_data: 'ap_start_go_blinkit_hermes', style: 'primary' }],
+      [{ text: '▶️ Firebase pool se start karo', callback_data: 'ap_start_go_blinkit_pro', style: 'success' }],
     ] : []),
     [{ text: '↩️ Back', callback_data: 'ap_start' }],
   ];
@@ -2633,26 +2396,8 @@ bot.action('ap_blinkit_key', async (ctx) => {
     .catch(async () => { await ctx.reply(text, kb(rows)).catch(() => {}); });
 });
 
-bot.action(new RegExp(`^ap_start_go_(${[...startPresets.START_SOURCE_PRESET_IDS, ...startPresets.LEGACY_START_SOURCE_PRESET_IDS, ...otpBotProfiles.OTP_BOT_PROFILE_IDS, 'firebase'].join('|')}|custom_[a-z0-9]+)$`), async (ctx) => {
+bot.action(new RegExp(`^ap_start_go_(${[...startPresets.START_SOURCE_PRESET_IDS, ...startPresets.LEGACY_START_SOURCE_PRESET_IDS, 'firebase'].join('|')})$`), async (ctx) => {
   await launchBatch(ctx, { source: ctx.match[1] });
-});
-
-// ⚙️ Advanced source list (Firebase only / HardXotp / delete all)
-bot.action('ap_start_adv', async (ctx) => {
-  if (!(await gate(ctx))) return;
-  if (isAutopilotRunning()) {
-    await ctx.answerCbQuery('Pehle se chal raha hai!', { show_alert: true }).catch(() => {});
-    return;
-  }
-  await ctx.answerCbQuery().catch(() => {});
-  const text = section('⚙️ Advanced Source', [
-    'Yahan se purane source bhi chun sakte ho.',
-    '',
-    sub('Normal use ke liye ↩️ Back karke teen main buttons hi kaafi hain.'),
-  ].join('\n'));
-  const rows = advancedSourceRows();
-  await ctx.editMessageText(text, kb(rows))
-    .catch(async () => { await ctx.reply(text, kb(rows)).catch(() => {}); });
 });
 
 // 🗑 Delete All Firebase — pehle confirm, phir poori list saaf + delete-memory
@@ -2667,7 +2412,6 @@ bot.action('ap_src_delete_all', async (ctx) => {
     ``,
     `› Sab delete ho jayenge aur <b>Firebase mode OFF</b> rahega.`,
     `› Delete yaad rahega — restart/redeploy par seeding inhe wapas <b>nahi</b> laayegi.`,
-    `› Hermes / HardXotp bot isse bilkul affect nahi hote.`,
     ``,
     sub('Wapas chahiye to naya DB add karo (Settings → Firebase Sources → Add Firebase).'),
   ].join('\n'));
@@ -2690,7 +2434,7 @@ bot.action('ap_src_delete_all_yes', async (ctx) => {
     `✅ <b>${result.removed}</b> sources delete — ab Firebase mode OFF hai.`,
     `🧠 ${result.remembered || result.removed} URLs yaad rakhi gayi — restart par wapas nahi aayengi.`,
     ``,
-    `📨 Hermes / 🔐 HardXotp bot isse untouched hain — START se woh chuno.`,
+    `🔥 Number/OTP source hamesha Firebase pool hi hai — isse woh nahi badalta.`,
     sub('Naya DB add karte hi Firebase dobara chalu ho jayega.'),
   ].join('\n'));
   const rows = [
@@ -2809,7 +2553,7 @@ function telegramLoginStageLabel(stage) {
     code: 'login code ka wait',
     password: '2FA password ka wait',
     name: 'naam ka wait',
-    verifying: 'Hermes test',
+    verifying: 'spare account check',
   }[stage] || 'login chal raha hai';
 }
 
@@ -2942,12 +2686,10 @@ async function askTelegramLoginValue(flow, stage, prompt, validate) {
 
 function telegramAccountCard() {
   const status = telegramProviderStatus();
-  const botName = String(status.botUsername || 'HermeshuOTPROBOT').replace(/^@+/, '');
   const flow = telegramLoginFlow;
   const ready = Boolean(status.apiIdPresent && status.apiHashPresent && status.sessionPresent);
   return section('👤 Telegram Account', [
     field('Status', (flow || status.loginInProgress) ? '⏳ LOGIN CHAL RAHA' : (ready ? 'READY' : 'SETUP PENDING')),
-    field('Bot', `@${botName}`),
     field('API ID', status.apiIdPresent ? '✅ saved' : '❌ missing'),
     field('API hash', status.apiHashPresent ? '✅ saved' : '❌ missing'),
     field('Credential source', status.apiCredentialsSource || 'not set'),
@@ -3102,7 +2844,7 @@ async function runTelegramLoginFlow(flow) {
             field('Delivery', delivery),
             ``,
             '<b>Send:</b> Telegram ka login code yahan bhejo.',
-            sub('Ye Hermes OTP nahi — spare Telegram account ka login code hai.'),
+            sub('Ye Gold Drop OTP nahi — spare Telegram account ka login code hai.'),
           ].join('\n')),
           (raw) => {
             const value = String(raw || '').replace(/[\s-]+/g, '').trim();
@@ -3175,22 +2917,22 @@ async function runTelegramLoginFlow(flow) {
 
     if (flow.cancelled) throw telegramLoginAbortError();
     flow.apiHash = '';
-    try { bs.setSetting('telegramOtpMode', true); } catch {}
 
     flow.stage = 'verifying';
-    let verifyLine = 'Hermes test baaki hai — Settings → 🧪 Test Hermes dabao.';
+    let verifyLine = 'Spare account save ho gaya — START se Firebase batch chala sakte ho.';
     try {
-      const verify = await telegramOtp.verifyTelegramOtpConnection({ sendStartIfEmpty: true });
-      const verifyBot = String(verify.botUsername || result.botUsername || 'HermeshuOTPROBOT').replace(/^@+/, '');
-      verifyLine = `@${verifyBot} connect ho gaya${verify.currentPhone ? ` · current number ${verify.currentPhone}` : ''}${verify.buttons?.length ? ` · buttons mile: ${verify.buttons.slice(0, 6).join(' · ')}` : ''}`;
+      const verify = await telegramOtp.telegramUserClientStatus();
+      verifyLine = verify?.configured
+        ? `Spare account ready${verify.me ? ` · ${verify.me}` : ''} — START se Firebase batch chala sakte ho.`
+        : 'Spare account save ho gaya — START se Firebase batch chala sakte ho.';
     } catch (e) {
-      verifyLine = `Login saved hai, lekin Hermes test abhi fail: ${shortTelegramLoginError(e)} — Settings → 🧪 Test Hermes se dobara check karo.`;
+      verifyLine = `Login saved hai — spare account status check nahi ho paya (${shortTelegramLoginError(e)}).`;
     }
 
     await sendTelegramLoginMessage(flow, section('✅ Telegram Account Add Ho Gaya', [
       field('Account', esc(result.me || result.accountLabel || maskTelegramLoginPhone(result.phone || flow.phone) || 'saved')),
-      field('Hermes mode', '📨 ON (Telegram only)'),
-      field('Hermes test', esc(verifyLine)),
+      field('Number source', '🔥 Firebase pool'),
+      field('Spare account', esc(verifyLine)),
       field('Session', '🔐 secure saved — chat me kabhi nahi dikhegi'),
       field('World Bot', `✅ isi account se @${esc(worldBot.worldBotUsername())} ke buttons click honge`),
       field('Shop Bot stock', `✅ isi account se @${esc(shopStock.shopBotConfig().username)} ko JSON files jayengi`),
@@ -3623,14 +3365,13 @@ bot.action('ap_nocap_key', async (ctx) => {
 
 // ===== 🧙‍♂️ QUICK SETUP WIZARD — ek tap me saara setup =====
 //   1) Account engine: Chromium vs Swiggy World Bot
-//   2) OTP bot: Hermes / Hathi / Chauhan
+//   2) Number + OTP: hamesha Firebase pool
 //   3) Proxy: with or without (agar with to URL paste karo)
 //   4) Confirm: saara setup dikhao → Start / Cancel
 
 function setupWizardCard(st) {
   const c = st.choices || {};
   const engineLabel = c.accountEngine === 'worldbot' ? '🌍 Swiggy World Bot' : '🧩 Chromium (Direct API)';
-  const otpLabel = c.otpBotProfile ? otpBotProfiles.getOtpBotProfile(c.otpBotProfile).uiLabel : '—';
   const proxyLabel = c.proxy === 'yes' ? '✅ With Proxy' : '❌ Without Proxy (Direct)';
   const proxyDetail = c.proxyUrl ? ` · <code>${esc(c.proxyUrl.replace(/\/\/[^@]*@/, '//***:***@'))}</code>` : '';
 
@@ -3638,7 +3379,7 @@ function setupWizardCard(st) {
     '🧙‍♂️ <b>Quick Setup — sab kuch ek saath</b>',
     '',
     `1️⃣ Account Engine: <b>${engineLabel}</b>`,
-    `2️⃣ OTP Bot: <b>${otpLabel}</b>`,
+    `2️⃣ Number + OTP: <b>🔥 Firebase pool</b>`,
     `3️⃣ Proxy: <b>${proxyLabel}</b>${proxyDetail}`,
     '',
   ];
@@ -3652,12 +3393,6 @@ function setupWizardCard(st) {
       { text: '🧩 Chromium (Direct API)', callback_data: 'ap_setup_engine_direct', style: 'success' },
       { text: '🌍 Swiggy World Bot', callback_data: 'ap_setup_engine_worldbot', style: 'primary' },
     ]);
-  } else if (stage === 'otp_bot') {
-    lines.push('Kaunsa OTP bot number + OTP dega?');
-    const profiles = otpBotProfiles.listOtpBotProfiles();
-    for (const p of profiles) {
-      rows.push([{ text: `${p.emoji} ${p.uiLabel} (@${p.username})`, callback_data: `ap_setup_otp_${p.id}`, style: 'success' }]);
-    }
   } else if (stage === 'proxy_choice') {
     lines.push('Proxy use karna hai?');
     rows.push([
@@ -3693,7 +3428,7 @@ bot.action('ap_setup_engine_direct', async (ctx) => {
   const st = pending.get(String(ctx.from.id));
   if (!st || st.action !== 'setup_wizard') return;
   st.choices.accountEngine = 'direct';
-  st.stage = 'otp_bot';
+  st.stage = 'proxy_choice';
   pending.set(String(ctx.from.id), st);
   const card = setupWizardCard(st);
   await editOrSend(ctx, card.text, card.rows);
@@ -3705,19 +3440,6 @@ bot.action('ap_setup_engine_worldbot', async (ctx) => {
   const st = pending.get(String(ctx.from.id));
   if (!st || st.action !== 'setup_wizard') return;
   st.choices.accountEngine = 'worldbot';
-  st.stage = 'otp_bot';
-  pending.set(String(ctx.from.id), st);
-  const card = setupWizardCard(st);
-  await editOrSend(ctx, card.text, card.rows);
-});
-
-// OTP bot choice
-bot.action(/^ap_setup_otp_(hermes|hathi|chauhan|custom_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const st = pending.get(String(ctx.from.id));
-  if (!st || st.action !== 'setup_wizard') return;
-  st.choices.otpBotProfile = ctx.match[1];
   st.stage = 'proxy_choice';
   pending.set(String(ctx.from.id), st);
   const card = setupWizardCard(st);
@@ -3769,16 +3491,11 @@ bot.action('ap_setup_confirm_start', async (ctx) => {
   if (!st || st.action !== 'setup_wizard') return;
   const c = st.choices || {};
 
-  // Apply all settings
+  // Apply all settings (number/OTP source hamesha Firebase pool hai)
   try { bs.setSetting('accountEngine', c.accountEngine === 'worldbot' ? 'worldbot' : 'direct'); } catch {}
-  try { bs.setSetting('telegramOtpMode', true); } catch {}
-  if (c.otpBotProfile) {
-    try { bs.setSetting('otpBotProfile', c.otpBotProfile); } catch {}
-    try { telegramOtp.setActiveOtpBotProfile(c.otpBotProfile); } catch {}
-  }
 
   // Source preset based on engine
-  const sourcePreset = c.accountEngine === 'worldbot' ? 'otp_world' : 'otp_chromium';
+  const sourcePreset = c.accountEngine === 'worldbot' ? 'world' : 'otp_chromium';
 
   pending.delete(String(ctx.from.id));
 
@@ -3894,10 +3611,9 @@ bot.action('ap_toggle_neverstop', async (ctx) => {
 // (@SwiggyByWorldBot ke buttons click; koi proxy nahi). Batch chalte waqt
 // badalna allowed nahi — warna aadha batch ek engine par, aadha doosre par.
 // 👤 Owner ke do saaf options (Settings me do buttons):
-//   🧩 OTP BOT + CHROMIUM      → number/OTP OTP bot se, account Chromium bridge se
-//   🌍 OTP BOT + SWIGGY WORLD  → number/OTP OTP bot se, account World Bot se
-// Engine badalne par number-source ko chhedte nahi — OTP bot hi rehta hai
-// (pipeline dono engine ke saath telegram numbers/OTP chalati hai).
+//   🧩 FIREBASE + CHROMIUM      → number/OTP Firebase pool se, account Chromium bridge se
+//   🌍 FIREBASE + SWIGGY WORLD  → number/OTP Firebase pool se, account World Bot se
+// Engine badalne par number-source ko chhedte nahi — Firebase pool hi rehta hai.
 async function applyAccountEngineChoice(ctx, next) {
   if (!(await gate(ctx))) return;
   if (isAutopilotRunning()) {
@@ -3912,14 +3628,14 @@ async function applyAccountEngineChoice(ctx, next) {
     return;
   }
   let note = want === 'worldbot'
-    ? '🌍 OTP BOT + SWIGGY WORLD ON — number/OTP OTP bot se, account @' + worldBot.worldBotUsername() + ' ke buttons se.'
-    : '🧩 OTP BOT + CHROMIUM ON — number/OTP OTP bot se, account is bot ke apne Swiggy bridge (Chromium) se.';
+    ? '🌍 FIREBASE + SWIGGY WORLD ON — number/OTP Firebase pool se, account @' + worldBot.worldBotUsername() + ' ke buttons se.'
+    : '🧩 FIREBASE + CHROMIUM ON — number/OTP Firebase pool se, account is bot ke apne Swiggy bridge (Chromium) se.';
   if (already) note = `${note} (pehle se yahi chalu hai)`;
   if (want === 'worldbot') {
     let st = {};
     try { st = await telegramOtp.telegramUserClientStatus(); } catch {}
     if (!st.configured) {
-      note = '⚠️ Swiggy World ke liye spare Telegram account chahiye — Settings → Add Telegram Account karo. (Abhi ke liye 🧩 OTP BOT + CHROMIUM chalega.)';
+      note = '⚠️ Swiggy World ke liye spare Telegram account chahiye — Settings → Add Telegram Account karo. (Abhi ke liye 🧩 FIREBASE + CHROMIUM chalega.)';
     }
   }
   await ctx.answerCbQuery(note, { show_alert: true }).catch(() => {});
@@ -3927,12 +3643,12 @@ async function applyAccountEngineChoice(ctx, next) {
 }
 
 bot.action('ap_engine_chromium', async (ctx) => {
-  await ctx.answerCbQuery('🧩 OTP bot + Chromium').catch(() => {});
+  await ctx.answerCbQuery('🧩 Firebase + Chromium').catch(() => {});
   await applyAccountEngineChoice(ctx, 'direct');
 });
 
 bot.action('ap_engine_worldbot', async (ctx) => {
-  await ctx.answerCbQuery('🌍 OTP bot + Swiggy World').catch(() => {});
+  await ctx.answerCbQuery('🌍 Firebase + Swiggy World').catch(() => {});
   await applyAccountEngineChoice(ctx, 'worldbot');
 });
 
@@ -4076,122 +3792,8 @@ bot.action('ap_toggle_offline', async (ctx) => {
 });
 
 // ---------------------------------------------------------------------------
-// 📨 Telegram Hermes settings — mode, timing, spare-account login/test/remove
+// 📨 Telegram spare-account settings — login/remove
 // ---------------------------------------------------------------------------
-// 🤖 Kaunsa OTP bot — Hermes / Hathi / HardXotp (sab ek hi spare session se).
-bot.action('ap_pick_otp_bot', async (ctx) => {
-  if (!(await gate(ctx))) return;
-  if (isAutopilotRunning()) {
-    await ctx.answerCbQuery('⏳ Batch chal raha hai — pehle STOP karo.', { show_alert: true }).catch(() => {});
-    return;
-  }
-  await ctx.answerCbQuery().catch(() => {});
-  const current = bs.getSetting('otpBotProfile');
-  const botLines = otpBotProfiles.listOtpBotProfiles().flatMap((profile) => ([
-    `${current === profile.id ? '✅' : '▫️'} <b>${profile.emoji || '📨'} ${esc(profile.label)}</b> — <code>@${esc(profile.username)}</code>`,
-    sub(profile.hint),
-    '',
-  ]));
-  const text = section('🤖 OTP Bot Chuno', [
-    `Abhi: <b>${esc(bs.fmtSetting('otpBotProfile'))}</b>`,
-    ``,
-    ...botLines,
-    sub('Sab same spare Telegram account/session se chalte hain; sirf buttons badalte hain.'),
-  ].join('\n'));
-  const rows = [
-    ...otpBotProfiles.listOtpBotProfiles().map((profile) => [{
-      text: `${current === profile.id ? '✅ ' : ''}${profile.emoji || '📨'} ${profile.label}`,
-      callback_data: `ap_set_otp_bot_${profile.id}`,
-      style: 'success',
-    }]),
-    [{ text: '↩️ Settings', callback_data: 'ap_settings', style: 'primary' }],
-  ];
-  await ctx.editMessageText(text, kb(rows))
-    .catch(async () => { await ctx.reply(text, kb(rows)).catch(() => {}); });
-});
-
-bot.action(new RegExp(`^ap_set_otp_bot_(${otpBotProfiles.OTP_BOT_PROFILE_IDS.join('|')}|custom_[a-z0-9]+)$`), async (ctx) => {
-  if (!(await gate(ctx))) return;
-  if (isAutopilotRunning()) {
-    await ctx.answerCbQuery('⏳ Batch chal raha hai — pehle STOP karo.', { show_alert: true }).catch(() => {});
-    return;
-  }
-  const id = ctx.match[1];
-  const r = bs.setSetting('otpBotProfile', id);
-  if (r.ok) {
-    try { bs.setSetting('telegramOtpMode', true); } catch {}
-    try { telegramOtp.setActiveOtpBotProfile(id); } catch {}
-  }
-  await ctx.answerCbQuery(r.ok ? `🤖 OTP bot = ${bs.fmtSetting('otpBotProfile')}` : `❌ ${r.error}`, !r.ok && { show_alert: true }).catch(() => {});
-  const text = settingsCard();
-  await ctx.editMessageText(text, kb(settingsRows()))
-    .catch(async () => { await ctx.reply(text, kb(settingsRows())).catch(() => {}); });
-});
-
-bot.action('ap_toggle_telegram', async (ctx) => {
-  if (!(await gate(ctx))) return;
-  if (isAutopilotRunning()) {
-    await ctx.answerCbQuery('⏳ Batch chal raha hai — source beech me nahi badal sakte. Pehle STOP karo.', { show_alert: true }).catch(() => {});
-    return;
-  }
-  if (telegramLoginFlow || telegramProviderStatus().loginInProgress) {
-    await ctx.answerCbQuery('⏳ Telegram login chal raha hai — pehle use complete ya cancel karo.', { show_alert: true }).catch(() => {});
-    return;
-  }
-  const wantOn = !telegramSettingEnabled();
-  const r = bs.setSetting('telegramOtpMode', wantOn);
-  if (!r.ok) {
-    await ctx.answerCbQuery(`❌ ${r.error}`, { show_alert: true }).catch(() => {});
-    return;
-  }
-  const resolved = resolvedNumberSourceMode();
-  const status = telegramProviderStatus();
-  let note = wantOn
-    ? '📨 Hermes mode ON — number + OTP Telegram se aayenge; Firebase fallback nahi hoga.'
-    : '📨 Hermes setting OFF kar di.';
-  if (!wantOn && resolved === 'telegram') {
-    note = '⚠️ Setting OFF hai, lekin env NUMBER_SOURCE/configured Telegram ki wajah se source abhi Telegram hi resolve ho raha hai.';
-  } else if (wantOn && !status.configured) {
-    note = '📨 Hermes mode ON — ab Add Telegram Account se spare account login karo.';
-  }
-  await ctx.answerCbQuery(note, { show_alert: true }).catch(() => {});
-  await editOrSend(ctx, settingsCard(), settingsRows());
-});
-
-bot.action('ap_pick_telegram_wait', async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  await editOrSend(ctx, section('⏳ Hermes OTP Wait — REFRESH kitni der?', [
-    `Abhi: <b>${bs.fmtSetting('telegramOtpTimeoutMs')}</b>`,
-    ``,
-    sub('Swiggy OTP bhejne ke baad itni der Hermes REFRESH hoga. OTP na aaye to NEW NUMBER se agla number aayega. Default 20s hai.'),
-  ].join('\n')), pickRows('ap_set_telegram_wait_', TELEGRAM_WAIT_PRESETS));
-});
-
-bot.action(/^ap_set_telegram_wait_(\d+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  const r = bs.setSetting('telegramOtpTimeoutMs', Number(ctx.match[1]));
-  await ctx.answerCbQuery(r.ok ? `⏳ Hermes OTP wait = ${bs.fmtSetting('telegramOtpTimeoutMs')}` : `❌ ${r.error}`, !r.ok && { show_alert: true }).catch(() => {});
-  await editOrSend(ctx, settingsCard(), settingsRows());
-});
-
-bot.action('ap_pick_telegram_refresh', async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  await editOrSend(ctx, section('🔄 Hermes Refresh Interval', [
-    `Abhi: <b>${bs.fmtSetting('telegramOtpRefreshMs')}</b>`,
-    ``,
-    sub('OTP wait ke dauran Hermes ka REFRESH button itne gap par dobara check hoga. Default 2.5s hai.'),
-  ].join('\n')), pickRows('ap_set_telegram_refresh_', TELEGRAM_REFRESH_PRESETS));
-});
-
-bot.action(/^ap_set_telegram_refresh_(\d+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  const r = bs.setSetting('telegramOtpRefreshMs', Number(ctx.match[1]));
-  await ctx.answerCbQuery(r.ok ? `🔄 Hermes refresh = ${bs.fmtSetting('telegramOtpRefreshMs')}` : `❌ ${r.error}`, !r.ok && { show_alert: true }).catch(() => {});
-  await editOrSend(ctx, settingsCard(), settingsRows());
-});
-
 bot.action('ap_telegram_api_settings', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (!(await requirePrivateTelegramChat(ctx, 'Telegram API settings'))) return;
@@ -4285,10 +3887,7 @@ bot.action('ap_telegram_account', async (ctx) => {
   if (status.sessionPresent) {
     await ctx.answerCbQuery('👤 Telegram account saved hai.').catch(() => {});
     await editOrSend(ctx, telegramAccountCard(), [
-      [
-        { text: status.apiIdPresent && status.apiHashPresent ? '🔁 Dusra Account Login' : '🔑 API setup + Login', callback_data: 'ap_telegram_login_start', style: 'success' },
-        { text: '🧪 Test', callback_data: 'ap_test_hermes' },
-      ],
+      [{ text: status.apiIdPresent && status.apiHashPresent ? '🔁 Dusra Account Login' : '🔑 API setup + Login', callback_data: 'ap_telegram_login_start', style: 'success' }],
       [{ text: '🔑 Replace API ID / Hash', callback_data: 'ap_telegram_api_reset', style: 'primary' }],
       [
         { text: '🗑 Remove', callback_data: 'ap_remove_telegram', style: 'danger' },
@@ -4350,65 +3949,6 @@ bot.action('ap_telegram_login_cancel', async (ctx) => {
   ].join('\n')), settingsRows());
 });
 
-bot.action('ap_test_hermes', async (ctx) => {
-  if (!(await gate(ctx))) return;
-  if (!(await requirePrivateTelegramChat(ctx, 'Test Hermes'))) return;
-  if (isAutopilotRunning()) {
-    await ctx.answerCbQuery('⏳ Batch chal raha hai — Hermes chat batch ke paas hai; test baad me karo.', { show_alert: true }).catch(() => {});
-    return;
-  }
-  if (telegramLoginFlow || telegramProviderStatus().loginInProgress) {
-    await ctx.answerCbQuery('⏳ Telegram login chal raha hai — pehle use complete ya cancel karo.', { show_alert: true }).catch(() => {});
-    await editOrSend(ctx, telegramAccountCard(), telegramLoginRows());
-    return;
-  }
-
-  const status = telegramProviderStatus();
-  if (!status.configured) {
-    await ctx.answerCbQuery('⚙️ Telegram Hermes setup pending!', { show_alert: true }).catch(() => {});
-    await editOrSend(
-      ctx,
-      section('⚙️ Telegram Hermes Setup Pending', telegramOtp.telegramOtpSetupHintLines().join('\n')),
-      [
-        [{ text: '👤 Add Telegram Account', callback_data: 'ap_telegram_account', style: 'success' }],
-        [{ text: '↩️ Settings', callback_data: 'ap_settings', style: 'primary' }],
-      ]
-    );
-    return;
-  }
-
-  // Test se pehle wahi bot active karo jo Settings me chuna hua hai.
-  try { telegramOtp.setActiveOtpBotProfile(bs.getSetting('otpBotProfile')); } catch {}
-  await ctx.answerCbQuery('🧪 Hermes test…').catch(() => {});
-  const testBotLabel = status.otpBotProfileLabel || activeOtpBotLabel();
-  await editOrSend(ctx, section(`🧪 ${testBotLabel} Test`, [
-    `Spare Telegram account se Hermes connect karke latest card/buttons check kar raha hoon…`,
-  ].join('\n')), [[{ text: '↩️ Settings', callback_data: 'ap_settings', style: 'primary' }]]);
-  try {
-    const t0 = Date.now();
-    const r = await telegramOtp.verifyTelegramOtpConnection({ sendStartIfEmpty: true });
-    const botName = String(r.botUsername || status.botUsername || 'HermeshuOTPROBOT').replace(/^@+/, '');
-    await editOrSend(ctx, section('✅ Hermes Test OK', [
-      field('Hermes bot', `@${esc(botName)}`),
-      r.me ? field('Spare account', esc(r.me)) : '',
-      field('Current number', r.currentPhone ? `<code>${esc(r.currentPhone)}</code>` : 'abhi koi number card nahi mila'),
-      field('Buttons', r.buttons?.length ? esc(r.buttons.slice(0, 10).join(' · ')) : 'koi button nahi mila'),
-      field('Time', `${Date.now() - t0}ms${r.sentStart ? ' · /start bheja gaya' : ''}`),
-      ``,
-      field('Next', 'START → FIND NUMBER'),
-    ].filter(Boolean).join('\n')), settingsRows());
-  } catch (e) {
-    await editOrSend(ctx, section('❌ Hermes Test Fail', [
-      esc(shortTelegramLoginError(e)),
-      ``,
-      sub('Session expire? Add Telegram Account se dobara login. API galat? setup check karo.'),
-    ].join('\n')), [
-      [{ text: '👤 Add Telegram Account', callback_data: 'ap_telegram_account', style: 'success' }],
-      [{ text: '↩️ Settings', callback_data: 'ap_settings', style: 'primary' }],
-    ]);
-  }
-});
-
 bot.action('ap_remove_telegram', async (ctx) => {
   if (!(await gate(ctx))) return;
   if (!(await requirePrivateTelegramChat(ctx, 'Remove Telegram Account'))) return;
@@ -4425,7 +3965,7 @@ bot.action('ap_remove_telegram', async (ctx) => {
   await editOrSend(ctx, section('🗑 Remove Telegram Account?', [
     telegramAccountCard(),
     ``,
-    field('Effect', 'saved session delete + Hermes mode OFF'),
+    field('Effect', 'saved session delete (spare account)'),
     field('Account', 'Telegram account khud delete nahi hoga'),
     ``,
     sub('TELEGRAM_SESSION env me bhi ho to restart par wapas aa sakti hai — wahan se bhi hatao.'),
@@ -4448,12 +3988,10 @@ bot.action('ap_remove_telegram_confirm', async (ctx) => {
   }
   try {
     const r = await telegramOtp.clearTelegramSessionString();
-    try { bs.setSetting('telegramOtpMode', false); } catch {}
     await ctx.answerCbQuery('🗑 Telegram account remove ho gaya.').catch(() => {});
     await editOrSend(ctx, section('🗑 Telegram Account Removed', [
       field('Saved session file', r.removedFile ? '✅ delete ho gaya' : 'file nahi mili / already clear'),
       field('Process env', r.removedEnv ? '✅ current process se clear' : 'env session current process me nahi thi'),
-      field('Hermes mode', 'OFF'),
       r.envSessionMayReturnAfterRestart
         ? `⚠️ Session pehle env source se aayi thi — restart ke baad wapas na aaye, Render env <code>TELEGRAM_SESSION</code> bhi remove karo.`
         : '',
@@ -4471,830 +4009,6 @@ bot.action('ap_remove_telegram_confirm', async (ctx) => {
 // ---------------------------------------------------------------------------
 // Text input — add-source URL / custom target (wait-state)
 // ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// 🎓 CUSTOM BOT TRAINING — owner ka apna OTP/SMS bot add + train karna
-//   Add bot → Claim/Refresh training steps → buttons se order badlo,
-//   har step par OPTIONAL condition ("agar response me ye ho to…"),
-//   built-in (Hermes/HardXotp) training template se shuru karo, live Test,
-//   aur ek tap me is bot ko batch ka OTP bot banao.
-// ---------------------------------------------------------------------------
-const TRAIN_EMOJI_CHOICES = ['🤖', '📨', '🐘', '🔐', '📡', '🦾', '📲', '🚀'];
-const routineKey = (routine) => (routine === 'refresh' ? 'r' : 'c');
-const routineFromKey = (key) => (key === 'r' ? 'refresh' : 'claim');
-const trainBackRow = (text, callback_data) => [[{ text, callback_data }]];
-
-function trainStepCountLabel(bot) {
-  const c = bot?.routines?.claim?.length || 0;
-  const r = bot?.routines?.refresh?.length || 0;
-  return `claim ${c} steps · refresh ${r} steps`;
-}
-
-function trainListText() {
-  const bots = customBots.listCustomBots();
-  return section('🎓 Train Custom Bot', [
-    `Koi bhi OTP/SMS bot add karo aur use KHUD train karo —`,
-    `"ye message bhejo → agar ye response aaye to ye likho / ye button dabao /`,
-    `doosre bot par jao / Refresh dabao". Har cheez ka BUTTON hai.`,
-    ``,
-    ...(bots.length
-      ? bots.flatMap((bot) => [
-        `${bot.emoji} <b>${esc(bot.name)}</b> — <code>@${esc(bot.username)}</code>`,
-        sub(trainStepCountLabel(bot)),
-        '',
-      ])
-      : ['Abhi koi custom bot nahi hai. Neeche ➕ dabao.', '']),
-    sub('Training poori hone ke baad bot card se "Batch ka OTP bot banao" dabao.'),
-  ].join('\n'));
-}
-
-function trainListRows() {
-  const bots = customBots.listCustomBots();
-  const rows = bots.map((bot) => [{
-    text: `${bot.emoji} ${bot.name}`,
-    callback_data: `tr_view_${bot.id}`,
-    style: 'primary',
-  }]);
-  rows.push([{ text: '➕ Naya bot add karo', callback_data: 'ap_train_add', style: 'success' }]);
-  rows.push([{ text: '↩️ Settings', callback_data: 'ap_settings', style: 'primary' }]);
-  return rows;
-}
-
-function customBotCardText(bot) {
-  const claim = bot.routines.claim || [];
-  const refresh = bot.routines.refresh || [];
-  const selected = bs.getSetting('otpBotProfile') === bot.id;
-  return section(`${bot.emoji} ${bot.name}`, [
-    field('Bot', `@${esc(bot.username)}`),
-    field('Batch me', selected ? '✅ Haan — yahi OTP bot hai' : 'Nahi'),
-    field('Claim training', claim.length ? `${claim.length} steps (number lene ka flow)` : '— khali —'),
-    field('Refresh training', refresh.length ? `${refresh.length} steps (OTP check ka flow)` : '— khali —'),
-    '',
-    sub('Claim = number kaise aayega (START/click/type). Refresh = OTP kaise check hoga.'),
-    sub('Har step par OPTIONAL condition: "jab latest response me ye text ho tabhi step".'),
-  ].join('\n'));
-}
-
-function customBotCardRows(bot) {
-  const selected = bs.getSetting('otpBotProfile') === bot.id;
-  return [
-    [
-      { text: `📋 Claim (${bot.routines.claim.length})`, callback_data: `tr_cl_${bot.id}`, style: 'primary' },
-      { text: `🔄 Refresh (${bot.routines.refresh.length})`, callback_data: `tr_rf_${bot.id}` },
-    ],
-    [
-      { text: '🧪 Test claim (live)', callback_data: `tr_testc_${bot.id}` },
-      { text: '🧪 Test refresh (live)', callback_data: `tr_testr_${bot.id}` },
-    ],
-    [{ text: selected ? '✅ Batch ka OTP bot hai (tap = hata do)' : '▶️ Batch ka OTP bot banao', callback_data: `tr_use_${bot.id}`, style: selected ? 'success' : 'primary' }],
-    [
-      { text: '✏️ Naam badlo', callback_data: `tr_rename_${bot.id}` },
-      { text: `😀 Emoji: ${bot.emoji}`, callback_data: `tr_emoji_${bot.id}` },
-    ],
-    [{ text: '🗑 Delete bot', callback_data: `tr_delbot_${bot.id}`, style: 'danger' }],
-    [{ text: '↩️ Train Bots', callback_data: 'ap_train_bots', style: 'primary' }],
-  ];
-}
-
-function trainRoutineLines(bot, routine) {
-  const steps = bot.routines[routine] || [];
-  if (!steps.length) return ['— khali — neeche ➕ se steps add karo —'];
-  return steps.map((step, i) => `${i + 1}. ${esc(customBots.describeStep(step))}`);
-}
-
-function trainRoutineCard(bot, routine) {
-  const meta = customBots.ROUTINE_META[routine];
-  const steps = bot.routines[routine] || [];
-  return section(`${meta.icon} ${meta.label} — ${bot.name}`, [
-    field('Bot', `@${esc(bot.username)}`),
-    field('Steps', `${steps.length}/${customBots.MAX_STEPS_PER_ROUTINE}`),
-    sub(meta.desc),
-    '',
-    ...trainRoutineLines(bot, routine),
-    '',
-    sub('Step number dabao → condition/order/type-fallback badlo.'),
-    sub('Condition = "jab latest response me ye text ho TABHI step" (blank = hamesha).'),
-  ].join('\n'));
-}
-
-function trainRoutineRows(bot, routine) {
-  const k = routineKey(routine);
-  const steps = bot.routines[routine] || [];
-  const rows = [];
-  for (let i = 0; i < steps.length; i += 6) {
-    rows.push(steps.slice(i, i + 6).map((_, offset) => {
-      const idx = i + offset;
-      return { text: `${idx + 1}`, callback_data: `tr_step_${bot.id}_${k}_${idx}` };
-    }));
-  }
-  rows.push([
-    { text: '➕ Step add karo', callback_data: `tr_add_${bot.id}_${k}`, style: 'success' },
-    { text: '🧹 Saaf karo', callback_data: `tr_clear_${bot.id}_${k}`, style: 'danger' },
-  ]);
-  if (routine === 'claim') {
-    rows.push([
-      { text: '📋 Hermes template', callback_data: `tr_tmpl_${bot.id}_${k}_hermes` },
-      { text: '🔐 HardXotp template', callback_data: `tr_tmpl_${bot.id}_${k}_chauhan` },
-    ]);
-    rows.push([{ text: '🧪 Test claim (live)', callback_data: `tr_testc_${bot.id}`, style: 'primary' }]);
-  } else {
-    rows.push([
-      { text: '📋 Hermes refresh template', callback_data: `tr_tmpl_${bot.id}_${k}_hermes` },
-      { text: '🔐 HardXotp refresh template', callback_data: `tr_tmpl_${bot.id}_${k}_chauhan` },
-    ]);
-    rows.push([{ text: '🧪 Test refresh (live)', callback_data: `tr_testr_${bot.id}`, style: 'primary' }]);
-  }
-  rows.push([{ text: '↩️ Bot card', callback_data: `tr_view_${bot.id}`, style: 'primary' }]);
-  return rows;
-}
-
-function trainStepCard(bot, routine, idx) {
-  const step = bot.routines[routine][idx];
-  if (!step) return null;
-  const meta = customBots.STEP_KINDS[step.kind] || { icon: '❓', label: step.kind };
-  const lines = [
-    field('Step', `${idx + 1} · ${meta.icon} ${meta.label}`),
-    field('Kya karega', esc(customBots.describeStep(step))),
-    field('Condition', step.when?.match ? `jab response me "${esc(step.when.match)}" ho` : '— (hamesha chale)'),
-    field('Fail par', step.onFail === 'continue' ? 'Aage badho' : 'Routine rok do'),
-  ];
-  if (step.kind === 'click_button') {
-    lines.push(field('Type fallback', step.typeIfMissing ? `ON — na mile to "${esc(step.typeText || step.match)}" type karo` : 'OFF — sirf click'));
-  }
-  return section(`${meta.icon} Step ${idx + 1} — ${meta.label}`, lines.join('\n'));
-}
-
-function trainStepRows(bot, routine, idx) {
-  const k = routineKey(routine);
-  const step = bot.routines[routine][idx];
-  const kBack = routine === 'refresh' ? `tr_rf_${bot.id}` : `tr_cl_${bot.id}`;
-  const rows = [
-    [
-      { text: '⬆️ Upar', callback_data: `tr_mv_${bot.id}_${k}_${idx}_u` },
-      { text: '⬇️ Neeche', callback_data: `tr_mv_${bot.id}_${k}_${idx}_d` },
-      { text: '🗑 Delete', callback_data: `tr_del_${bot.id}_${k}_${idx}`, style: 'danger' },
-    ],
-    [
-      { text: '⚙️ Condition badlo', callback_data: `tr_cond_${bot.id}_${k}_${idx}` },
-      { text: step.onFail === 'continue' ? '🛑 Fail par: AAGE (tap = STOP)' : '🛑 Fail par: STOP (tap = AAGE)', callback_data: `tr_fail_${bot.id}_${k}_${idx}` },
-    ],
-  ];
-  if (['send_text', 'click_button', 'wait', 'switch_bot'].includes(step.kind)) {
-    rows.push([{ text: '✏️ Text/value badlo', callback_data: `tr_param_${bot.id}_${k}_${idx}` }]);
-  }
-  if (step.kind === 'click_button') {
-    rows.push([
-      { text: step.typeIfMissing ? '🔁 Type fallback: ON (tap = OFF)' : '🔁 Type fallback: OFF (tap = ON)', callback_data: `tr_clicktype_${bot.id}_${k}_${idx}` },
-      { text: '⌨️ Type text badlo', callback_data: `tr_typetext_${bot.id}_${k}_${idx}` },
-    ]);
-  }
-  rows.push([{ text: '↩️ Steps', callback_data: kBack, style: 'primary' }]);
-  return rows;
-}
-
-function trainAddKindRows(bot, routine) {
-  const k = routineKey(routine);
-  const kinds = ['send_text', 'click_button', 'wait', 'switch_bot', 'expect_number', 'expect_otp'];
-  const rows = [];
-  for (let i = 0; i < kinds.length; i += 2) {
-    rows.push(kinds.slice(i, i + 2).map((kind) => ({
-      text: `${customBots.STEP_KINDS[kind].icon} ${customBots.STEP_KINDS[kind].label}`,
-      callback_data: `tr_addkind_${bot.id}_${k}_${kind}`,
-    })));
-  }
-  rows.push([{ text: '↩️ Steps', callback_data: routine === 'refresh' ? `tr_rf_${bot.id}` : `tr_cl_${bot.id}`, style: 'primary' }]);
-  return rows;
-}
-
-function trainParseStepParam(kind, raw) {
-  const txt = String(raw || '').trim();
-  switch (kind) {
-    case 'send_text': {
-      if (!txt) return { error: 'Message khali hai — /start jaisa text bhejo.' };
-      return { patch: { text: txt.slice(0, customBots.MAX_TEXT_LEN) } };
-    }
-    case 'click_button': {
-      if (!txt) return { error: 'Button ka text khali hai — jaise: NEW NUMBER' };
-      // Sirf match badlo — typeText (type-fallback ka text) alag se editable hai.
-      return { patch: { match: txt.slice(0, customBots.MAX_MATCH_LEN) } };
-    }
-    case 'wait': {
-      const ms = Math.round(Number(txt.replace(/\D/g, '')));
-      if (!Number.isFinite(ms) || ms < 100) return { error: 'Milliseconds me number bhejo (jaise 2000).' };
-      return { patch: { ms: Math.min(30000, ms) } };
-    }
-    case 'switch_bot': {
-      const username = customBots.normalizeCustomUsername(txt);
-      if (!username) return { error: 'Username galat hai (@ ke bina, 5–32 chars). Jaise: AnotherBot123' };
-      return { patch: { username } };
-    }
-    default:
-      return { error: 'Is step me koi text nahi lagta.' };
-  }
-}
-
-async function showTrainRoutine(ctx, bot, routine) {
-  const text = trainRoutineCard(bot, routine);
-  await ctx.editMessageText(text, kb(trainRoutineRows(bot, routine)))
-    .catch(async () => { await ctx.reply(text, kb(trainRoutineRows(bot, routine))).catch(() => {}); });
-}
-
-async function showTrainBotCard(ctx, bot) {
-  const text = customBotCardText(bot);
-  await ctx.editMessageText(text, kb(customBotCardRows(bot)))
-    .catch(async () => { await ctx.reply(text, kb(customBotCardRows(bot))).catch(() => {}); });
-}
-
-async function showTrainStep(ctx, bot, routine, idx) {
-  const text = trainStepCard(bot, routine, idx);
-  if (!text) { await showTrainRoutine(ctx, bot, routine); return; }
-  const rows = trainStepRows(bot, routine, idx);
-  await ctx.editMessageText(text, kb(rows))
-    .catch(async () => { await ctx.reply(text, kb(rows)).catch(() => {}); });
-}
-
-// ---- Text input se aane wale training answers ---------------------------
-async function handleCustomBotPending(ctx, st, rawTxt) {
-  const uid = String(ctx.from?.id || '');
-  const pendingClear = () => pending.delete(uid);
-  const txt = String(rawTxt || '').trim();
-  if (st.ts && Date.now() - st.ts > 10 * 60_000) {
-    pendingClear();
-    await ctx.reply('⌛ Timeout ho gaya — phir se try karo.', kb(trainBackRow('↩️ Train Bots', 'ap_train_bots'))).catch(() => {});
-    return;
-  }
-
-  if (st.action === 'custom_bot_username') {
-    pendingClear();
-    const username = customBots.normalizeCustomUsername(txt);
-    if (!username) {
-      await ctx.reply('❌ Username galat hai. @ ke bina bhejo (5–32 letters/digits/underscore). Jaise: <code>HermeshuOTPROBOT</code>', kb(trainBackRow('↩️ Train Bots', 'ap_train_bots'))).catch(() => {});
-      return;
-    }
-    pending.set(uid, { ts: Date.now(), action: 'custom_bot_name', username });
-    await ctx.reply([
-      `👍 Bot: <code>@${esc(username)}</code>`,
-      '',
-      'Ab is bot ka <b>Naam</b> bhejo (jo lista me dikhe). Jaise: <code>Mera FastBot</code>',
-      sub('Blank/`-` bhejo to @' + esc(username) + ' hi naam rehega.'),
-    ].join('\n'), kb(trainBackRow('❌ Cancel', 'ap_train_bots'))).catch(() => {});
-    return;
-  }
-
-  if (st.action === 'custom_bot_name') {
-    pendingClear();
-    const name = txt === '-' ? '' : txt;
-    const r = customBots.createCustomBot({ name, username: st.username, emoji: '🤖' });
-    if (!r.ok) {
-      await ctx.reply(`❌ ${esc(r.error)}`, kb(trainBackRow('↩️ Train Bots', 'ap_train_bots'))).catch(() => {});
-      return;
-    }
-    const bot = r.bot;
-    await ctx.reply(section('✅ Bot add ho gaya', [
-      field('Bot', `${bot.emoji} <b>${esc(bot.name)}</b> — <code>@${esc(bot.username)}</code>`),
-      '',
-      'Ab iske do flows train karo:',
-      '📋 <b>Claim</b> — number kaise lena hai',
-      '🔄 <b>Refresh</b> — OTP kaise check karna hai',
-      '',
-      sub('Tip: pehle "📋 Hermes template" dabao — saari coding kiya hua default training ek tap me copy ho jata hai, phir edit karo.'),
-    ].join('\n')), kb(customBotCardRows(bot))).catch(() => {});
-    return;
-  }
-
-  if (st.action === 'custom_bot_rename') {
-    pendingClear();
-    if (txt === '-' || !txt) { await ctx.reply('Rename cancel.', kb(trainBackRow('↩️ Train Bots', 'ap_train_bots'))).catch(() => {}); return; }
-    const r = customBots.updateCustomBot(st.botId, { name: txt });
-    if (!r.ok) { await ctx.reply(`❌ ${esc(r.error)}`, kb(trainBackRow('↩️ Train Bots', 'ap_train_bots'))).catch(() => {}); return; }
-    await ctx.reply(`✅ Naam = <b>${esc(r.bot.name)}</b>`, kb(customBotCardRows(r.bot))).catch(() => {});
-    return;
-  }
-
-  if (st.action === 'custom_step_param' || st.action === 'custom_step_param_edit') {
-    pendingClear();
-    const kind = st.kind || customBots.getCustomBot(st.botId)?.routines?.[st.routine]?.[st.idx]?.kind;
-    const parsed = trainParseStepParam(kind, txt);
-    if (parsed.error) {
-      await ctx.reply(`❌ ${parsed.error}`, kb(trainBackRow('↩️ Steps', st.routine === 'refresh' ? `tr_rf_${st.botId}` : `tr_cl_${st.botId}`))).catch(() => {});
-      return;
-    }
-    if (st.action === 'custom_step_param') {
-      const r = customBots.addStep(st.botId, st.routine, { kind, ...parsed.patch });
-      if (!r.ok) { await ctx.reply(`❌ ${esc(r.error)}`, kb(trainBackRow('↩️ Steps', st.routine === 'refresh' ? `tr_rf_${st.botId}` : `tr_cl_${st.botId}`))).catch(() => {}); return; }
-      const added = (r.routine || [])[r.routine.length - 1];
-      pending.set(uid, { ts: Date.now(), action: 'custom_step_cond', botId: st.botId, routine: st.routine, stepId: added?.id || '' });
-      await ctx.reply([
-        `✅ Step add: <b>${esc(customBots.describeStep(added || parsed.patch))}</b>`,
-        '',
-        '⚙️ <b>Condition?</b> — "jab LATEST response me ye text ho TABHI ye step chale"',
-        sub('Jaise: <code>OTP Sent</code> ya <code>Login</code>. re: ke saath regex bhi chalti hai.'),
-        sub('Blank/`-` bhejo = hamesha chale (koi condition nahi).'),
-      ].join('\n'), kb(trainBackRow('⏭️ Condition skip', `tr_condskip_${st.botId}_${routineKey(st.routine)}_${added?.id || ''}`))).catch(() => {});
-      return;
-    }
-    // Edit mode — existing step ka param badalna hai
-    const bot = customBots.getCustomBot(st.botId);
-    const step = bot?.routines?.[st.routine]?.[st.idx];
-    if (!step) { await ctx.reply('❌ Step nahi mila.', kb(trainBackRow('↩️ Steps', st.routine === 'refresh' ? `tr_rf_${st.botId}` : `tr_cl_${st.botId}`))).catch(() => {}); return; }
-    const r = customBots.updateStep(st.botId, st.routine, step.id, parsed.patch);
-    if (!r.ok) { await ctx.reply(`❌ ${esc(r.error)}`).catch(() => {}); return; }
-    const botAfter = customBots.getCustomBot(st.botId);
-    const newIdx = botAfter.routines[st.routine].findIndex((s) => s.id === step.id);
-    await ctx.reply('✅ Badal gaya.', kb(trainStepRows(botAfter, st.routine, newIdx))).catch(() => {});
-    return;
-  }
-
-  if (st.action === 'custom_step_typetext') {
-    pendingClear();
-    const bot = customBots.getCustomBot(st.botId);
-    const step = bot?.routines?.[st.routine]?.[st.idx];
-    if (!step) { await ctx.reply('❌ Step nahi mila.').catch(() => {}); return; }
-    const value = txt.replace(/\s+$/g, '').slice(0, customBots.MAX_MATCH_LEN);
-    if (!value) { await ctx.reply('❌ Khali nahi ho sakta — typeText bhejo.').catch(() => {}); return; }
-    const r = customBots.updateStep(st.botId, st.routine, step.id, { typeText: value });
-    const botAfter = customBots.getCustomBot(st.botId);
-    const newIdx = botAfter?.routines?.[st.routine]?.findIndex((s) => s.id === step.id) ?? st.idx;
-    await ctx.reply(r.ok ? `✅ Type fallback text = "${esc(value)}"` : `❌ ${esc(r.error || 'update fail')}`,
-      botAfter ? kb(trainStepRows(botAfter, st.routine, newIdx)) : undefined).catch(() => {});
-    return;
-  }
-
-  if (st.action === 'custom_step_cond') {
-    pendingClear();
-    const bot = customBots.getCustomBot(st.botId);
-    const step = bot?.routines?.[st.routine]?.find((s) => s.id === st.stepId);
-    if (!step) { await ctx.reply('❌ Step nahi mila.', kb(trainBackRow('↩️ Train Bots', 'ap_train_bots'))).catch(() => {}); return; }
-    const clear = (txt === '-' || txt === '');
-    const r = customBots.updateStep(st.botId, st.routine, st.stepId, { when: clear ? null : { match: txt.slice(0, customBots.MAX_MATCH_LEN) } });
-    if (!r.ok) { await ctx.reply(`❌ ${esc(r.error)}`).catch(() => {}); return; }
-    const botAfter = customBots.getCustomBot(st.botId);
-    await ctx.reply(clear
-      ? '✅ Condition hata di — step hamesha chalega.'
-      : `✅ Condition lag gayi — step sirf tab chalega jab response me "${esc(txt.slice(0, 60))}" ho.`,
-      kb(trainRoutineRows(botAfter, st.routine))).catch(() => {});
-    return;
-  }
-
-  pendingClear();
-}
-
-// ---- Action handlers ------------------------------------------------------
-bot.action(['ap_train_bots', 'ap_train_list'], async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  await ctx.editMessageText(trainListText(), kb(trainListRows()))
-    .catch(async () => { await ctx.reply(trainListText(), kb(trainListRows())).catch(() => {}); });
-});
-
-bot.action('ap_train_add', async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  pending.set(String(ctx.from.id), { ts: Date.now(), action: 'custom_bot_username' });
-  await editOrSend(ctx, section('➕ Naya Custom Bot', [
-    'Bot ka <b>username</b> bhejo (@ ke bina). Jaise:',
-    '<code>MyOtpBot123</code>',
-    '',
-    sub('Woh bot Telegram par maujood aur spare account se message/button-able hona chahiye (OTP bots, SMS forwarders…).'),
-  ].join('\n')), trainBackRow('❌ Cancel', 'ap_train_bots'));
-});
-
-bot.action(/^tr_view_(custom_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const bot2 = customBotById(ctx.match[1]);
-  if (!bot2) { await ctx.editMessageText('❌ Ye bot nahi mila (delete ho gaya?).', kb(trainBackRow('↩️ Train Bots', 'ap_train_bots'))).catch(() => {}); return; }
-  await showTrainBotCard(ctx, bot2);
-});
-
-bot.action(/^tr_rename_(custom_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const id = ctx.match[1];
-  if (!customBotById(id)) { await ctx.answerCbQuery('Bot nahi mila', { show_alert: true }).catch(() => {}); return; }
-  pending.set(String(ctx.from.id), { ts: Date.now(), action: 'custom_bot_rename', botId: id });
-  await editOrSend(ctx, '✏️ Naya Naam bhejo (ya `-` se cancel):', trainBackRow('❌ Cancel', `tr_view_${id}`));
-});
-
-bot.action(/^tr_emoji_(custom_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  const id = ctx.match[1];
-  const bot2 = customBotById(id);
-  if (!bot2) { await ctx.answerCbQuery('Bot nahi mila', { show_alert: true }).catch(() => {}); return; }
-  const idx = TRAIN_EMOJI_CHOICES.indexOf(bot2.emoji);
-  const next = TRAIN_EMOJI_CHOICES[(idx + 1) % TRAIN_EMOJI_CHOICES.length];
-  const r = customBots.updateCustomBot(id, { emoji: next });
-  await ctx.answerCbQuery(r.ok ? `Emoji ${next}` : 'Update fail').catch(() => {});
-  if (r.ok) await showTrainBotCard(ctx, r.bot);
-});
-
-// Is bot ko batch ka OTP bot banao (empty training par rok do).
-bot.action(/^tr_use(?:force)?_(custom_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  if (isAutopilotRunning()) {
-    await ctx.answerCbQuery('⏳ Batch chal raha hai — pehle STOP karo.', { show_alert: true }).catch(() => {});
-    return;
-  }
-  const id = ctx.match[1];
-  const force = ctx.callbackQuery.data.startsWith('tr_useforce_');
-  const bot2 = customBotById(id);
-  if (!bot2) { await ctx.answerCbQuery('Bot nahi mila', { show_alert: true }).catch(() => {}); return; }
-  // Toggle OFF — pehle se yahi OTP bot hai to Hermes wapas select kar do.
-  if (!force && bs.getSetting('otpBotProfile') === id) {
-    try { bs.setSetting('otpBotProfile', 'hermes'); } catch {}
-    try { telegramOtp.setActiveOtpBotProfile('hermes'); } catch {}
-    await ctx.answerCbQuery('Hermes wapas select ho gaya').catch(() => {});
-    const botOff = customBots.getCustomBot(id);
-    if (botOff) await showTrainBotCard(ctx, botOff);
-    return;
-  }
-  const claimEmpty = (bot2.routines.claim || []).length === 0;
-  const refreshEmpty = (bot2.routines.refresh || []).length === 0;
-  if ((claimEmpty || refreshEmpty) && !force) {
-    const missing = [claimEmpty ? 'CLAIM' : '', refreshEmpty ? 'REFRESH' : ''].filter(Boolean).join(' + ');
-    await ctx.answerCbQuery(`⚠️ ${missing} training khali hai!`, { show_alert: true }).catch(() => {});
-    await editOrSend(ctx, section('⚠️ Training khali hai', [
-      field('Bot', `${bot2.emoji} <b>${esc(bot2.name)}</b>`),
-      `${missing} ke steps nahi hain — batch me number/OTP nahi aayega.`,
-      '',
-      sub('Pehle training poori karo, ya jaanke force banao.'),
-    ].join('\n')), [
-      [{ text: '📋 Claim train karo', callback_data: `tr_cl_${id}`, style: 'primary' }, { text: '🔄 Refresh train karo', callback_data: `tr_rf_${id}` }],
-      [{ text: '⚠️ Phir bhi yahi banao', callback_data: `tr_useforce_${id}`, style: 'danger' }],
-      [{ text: '↩️ Bot card', callback_data: `tr_view_${id}`, style: 'primary' }],
-    ]);
-    return;
-  }
-  try { bs.setSetting('otpBotProfile', id); } catch {}
-  try { bs.setSetting('telegramOtpMode', true); } catch {}
-  try { telegramOtp.setActiveOtpBotProfile(id); } catch {}
-  await ctx.answerCbQuery(`🎓 ${bot2.name} ab batch ka OTP bot hai`).catch(() => {});
-  await editOrSend(ctx, section('🎓 Batch ka OTP bot', [
-    `<b>${esc(bot2.emoji)} ${esc(bot2.name)}</b> (<code>@${esc(bot2.username)}</code>) ab batch ka OTP bot hai.`,
-    '',
-    `Claim: <b>${(bot2.routines.claim || []).length} steps</b> · Refresh: <b>${(bot2.routines.refresh || []).length} steps</b>`,
-    sub('START dabao — training ke mutabik number/OTP aayega.'),
-  ].join('\n')), trainBackRow('▶️ START / Settings', 'ap_settings'));
-});
-
-bot.action(/^tr_delbot_(custom_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const id = ctx.match[1];
-  const bot2 = customBotById(id);
-  if (!bot2) { await ctx.editMessageText('❌ Bot nahi mila.', kb(trainBackRow('↩️ Train Bots', 'ap_train_bots'))).catch(() => {}); return; }
-  await editOrSend(ctx, section('🗑 Custom bot delete karein?', [
-    field('Bot', `${bot2.emoji} <b>${esc(bot2.name)}</b> — <code>@${esc(bot2.username)}</code>`),
-    field('Training', trainStepCountLabel(bot2)),
-    '',
-    sub('Training steps bhi delete ho jayenge. Batch me ye selected ho to Hermes wapas aa jayega.'),
-  ].join('\n')), [
-    [{ text: '🗑 Haan, delete karo', callback_data: `tr_delbot_yes_${id}`, style: 'danger' }],
-    [{ text: '↩️ Nahi, wapas', callback_data: `tr_view_${id}`, style: 'primary' }],
-  ]);
-});
-
-bot.action(/^tr_delbot_yes_(custom_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  const id = ctx.match[1];
-  // Agar ye batch ka OTP bot tha → Hermes wapas set karo (dangling id na rahe).
-  try {
-    if (bs.getSetting('otpBotProfile') === id) {
-      bs.setSetting('otpBotProfile', 'hermes');
-      telegramOtp.setActiveOtpBotProfile('hermes');
-    }
-  } catch {}
-  const r = customBots.deleteCustomBot(id);
-  await ctx.answerCbQuery(r.ok ? '🗑 Delete ho gaya' : 'Delete fail').catch(() => {});
-  await ctx.editMessageText(r.ok ? '🗑 Custom bot delete ho gaya.' : `❌ ${esc(r.error || 'delete fail')}`, kb(trainBackRow('↩️ Train Bots', 'ap_train_bots'))).catch(() => {});
-});
-
-// ---- Routine list (Claim / Refresh) --------------------------------------
-bot.action(/^tr_(cl|rf)_(custom_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const routine = routineFromKey(ctx.match[1]);
-  const bot2 = customBotById(ctx.match[2]);
-  if (!bot2) { await ctx.editMessageText('❌ Bot nahi mila.', kb(trainBackRow('↩️ Train Bots', 'ap_train_bots'))).catch(() => {}); return; }
-  await showTrainRoutine(ctx, bot2, routine);
-});
-
-bot.action(/^tr_add_(custom_[a-z0-9]+)_(c|r)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const bot2 = customBotById(ctx.match[1]);
-  const routine = routineFromKey(ctx.match[2]);
-  if (!bot2) { await ctx.answerCbQuery('Bot nahi mila', { show_alert: true }).catch(() => {}); return; }
-  if ((bot2.routines[routine] || []).length >= customBots.MAX_STEPS_PER_ROUTINE) {
-    await ctx.answerCbQuery(`Max ${customBots.MAX_STEPS_PER_ROUTINE} steps — pehle kuch delete karo`, { show_alert: true }).catch(() => {});
-    return;
-  }
-  await editOrSend(ctx, section('➕ Kaunsa step add karu?', [
-    sub('Button dabao — "✉️ Message bhejo" / "🖱 Button dabao" waali detail next message me maangunga.'),
-    sub('expect_* steps me koi input nahi lagta — seedha add ho jayenge.'),
-  ].join('\n')), trainAddKindRows(bot2, routine));
-});
-
-bot.action(/^tr_addkind_(custom_[a-z0-9]+)_(c|r)_(send_text|click_button|wait|switch_bot|expect_number|expect_otp)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const kind = ctx.match[3];
-  const bot2 = customBotById(id);
-  if (!bot2) { await ctx.answerCbQuery('Bot nahi mila', { show_alert: true }).catch(() => {}); return; }
-  if ((bot2.routines[routine] || []).length >= customBots.MAX_STEPS_PER_ROUTINE) {
-    await ctx.answerCbQuery(`Max ${customBots.MAX_STEPS_PER_ROUTINE} steps`, { show_alert: true }).catch(() => {});
-    return;
-  }
-  const uid = String(ctx.from.id);
-  if (kind === 'expect_number' || kind === 'expect_otp') {
-    const r = customBots.addStep(id, routine, { kind });
-    if (!r.ok) { await ctx.reply(`❌ ${esc(r.error)}`).catch(() => {}); return; }
-    const added = (r.routine || [])[r.routine.length - 1];
-    pending.set(uid, { ts: Date.now(), action: 'custom_step_cond', botId: id, routine, stepId: added?.id || '' });
-    await editOrSend(ctx, [
-      `✅ Step add: <b>${esc(customBots.describeStep(added))}</b>`,
-      '',
-      '⚙️ <b>Condition?</b> — "jab LATEST response me ye text ho TABHI ye step chale"',
-      sub('Blank/`-` bhejo = hamesha chale.'),
-    ].join('\n'), trainBackRow('⏭️ Condition skip', `tr_condskip_${id}_${routineKey(routine)}_${added?.id || ''}`));
-    return;
-  }
-  const meta = customBots.STEP_KINDS[kind];
-  pending.set(uid, { ts: Date.now(), action: 'custom_step_param', botId: id, routine, kind });
-  await editOrSend(ctx, [
-    `${meta.icon} <b>${esc(meta.label)}</b>`,
-    '',
-    `${meta.paramIcon} <b>${esc(meta.paramLabel)}</b> bhejo:`,
-    sub(`Example: <code>${esc(meta.placeholder)}</code>`),
-    ...(kind === 'click_button' ? [sub('Click se nahi chalega to wahi text AUTO type hoga (OFF karne ke liye step khulne ke baad 🔁 dabao). Regex chahiye to re: prefix (advanced).')] : []),
-    ...(kind === 'wait' ? [sub('100–30000 ms.')] : []),
-  ].join('\n'), trainBackRow('❌ Cancel', `tr_${routineKey(routine) === 'r' ? 'rf' : 'cl'}_${id}`));
-});
-
-bot.action(/^tr_step_(custom_[a-z0-9]+)_(c|r)_(\d{1,2})$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const idx = Number(ctx.match[3]);
-  const bot2 = customBotById(id);
-  if (!bot2) { await ctx.answerCbQuery('Bot nahi mila', { show_alert: true }).catch(() => {}); return; }
-  await showTrainStep(ctx, bot2, routine, idx);
-});
-
-bot.action(/^tr_mv_(custom_[a-z0-9]+)_(c|r)_(\d{1,2})_(u|d)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const idx = Number(ctx.match[3]);
-  const dir = ctx.match[4] === 'u' ? -1 : 1;
-  const bot2 = customBotById(id);
-  const step = bot2?.routines?.[routine]?.[idx];
-  if (!step) { await ctx.answerCbQuery('Step nahi mila', { show_alert: true }).catch(() => {}); return; }
-  const r = customBots.moveStep(id, routine, step.id, dir);
-  await ctx.answerCbQuery(r.ok ? '↕️ Moved' : 'Move fail').catch(() => {});
-  if (r.ok) {
-    const botAfter = customBots.getCustomBot(id);
-    const newIdx = botAfter.routines[routine].findIndex((s) => s.id === step.id);
-    await showTrainStep(ctx, botAfter, routine, newIdx);
-  }
-});
-
-bot.action(/^tr_del_(custom_[a-z0-9]+)_(c|r)_(\d{1,2})$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const idx = Number(ctx.match[3]);
-  const bot2 = customBotById(id);
-  const step = bot2?.routines?.[routine]?.[idx];
-  if (!step) { await ctx.answerCbQuery('Step nahi mila', { show_alert: true }).catch(() => {}); return; }
-  const r = customBots.removeStep(id, routine, step.id);
-  await ctx.answerCbQuery(r.ok ? '🗑 Step delete' : 'Delete fail').catch(() => {});
-  if (r.ok) await showTrainRoutine(ctx, customBots.getCustomBot(id), routine);
-});
-
-bot.action(/^tr_cond_(custom_[a-z0-9]+)_(c|r)_(\d{1,2})$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const idx = Number(ctx.match[3]);
-  const bot2 = customBotById(id);
-  const step = bot2?.routines?.[routine]?.[idx];
-  if (!step) { await ctx.answerCbQuery('Step nahi mila', { show_alert: true }).catch(() => {}); return; }
-  pending.set(String(ctx.from.id), { ts: Date.now(), action: 'custom_step_cond', botId: id, routine, stepId: step.id });
-  await editOrSend(ctx, [
-    '⚙️ <b>Condition</b> — "jab LATEST response me ye text ho TABHI ye step chale"',
-    '',
-    `Abhi: ${step.when?.match ? `"${esc(step.when.match)}"` : '— (koi condition nahi)'}`,
-    '',
-    sub('Naya text bhejo (jaise <code>OTP Sent</code>). re: ke saath regex bhi.'),
-    sub('Blank/`-` bhejo = condition hata do.'),
-  ].join('\n'), trainBackRow('❌ Cancel', routine === 'refresh' ? `tr_rf_${id}` : `tr_cl_${id}`));
-});
-
-bot.action(/^tr_condskip_(custom_[a-z0-9]+)_(c|r)_(st_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  pending.delete(String(ctx.from.id));
-  const bot2 = customBotById(id);
-  if (bot2) await showTrainRoutine(ctx, bot2, routine);
-});
-
-bot.action(/^tr_fail_(custom_[a-z0-9]+)_(c|r)_(\d{1,2})$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const idx = Number(ctx.match[3]);
-  const bot2 = customBotById(id);
-  const step = bot2?.routines?.[routine]?.[idx];
-  if (!step) { await ctx.answerCbQuery('Step nahi mila', { show_alert: true }).catch(() => {}); return; }
-  const next = step.onFail === 'continue' ? 'stop' : 'continue';
-  const r = customBots.updateStep(id, routine, step.id, { onFail: next });
-  await ctx.answerCbQuery(next === 'continue' ? 'Fail par: AAGE' : 'Fail par: STOP').catch(() => {});
-  if (r.ok) await showTrainStep(ctx, customBots.getCustomBot(id), routine, idx);
-});
-
-bot.action(/^tr_clicktype_(custom_[a-z0-9]+)_(c|r)_(\d{1,2})$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const idx = Number(ctx.match[3]);
-  const bot2 = customBotById(id);
-  const step = bot2?.routines?.[routine]?.[idx];
-  if (!step) { await ctx.answerCbQuery('Step nahi mila', { show_alert: true }).catch(() => {}); return; }
-  const r = customBots.updateStep(id, routine, step.id, { typeIfMissing: !step.typeIfMissing });
-  await ctx.answerCbQuery(!step.typeIfMissing ? '🔁 Type fallback ON' : '🔁 Type fallback OFF').catch(() => {});
-  if (r.ok) await showTrainStep(ctx, customBots.getCustomBot(id), routine, idx);
-});
-
-bot.action(/^tr_typetext_(custom_[a-z0-9]+)_(c|r)_(\d{1,2})$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const idx = Number(ctx.match[3]);
-  const bot2 = customBotById(id);
-  const step = bot2?.routines?.[routine]?.[idx];
-  if (!step) { await ctx.answerCbQuery('Step nahi mila', { show_alert: true }).catch(() => {}); return; }
-  pending.set(String(ctx.from.id), { ts: Date.now(), action: 'custom_step_typetext', botId: id, routine, idx });
-  await editOrSend(ctx, [
-    '⌨️ <b>Type fallback text</b> — button na mile/click na chale to BOT KO YEH bhejunga:',
-    `Abhi: <code>${esc(step.typeText || step.match)}</code>`,
-    '',
-    sub('Naya text bhejo (jaise <code>Refresh</code> ya <code>View Messages</code>).'),
-  ].join('\n'), trainBackRow('❌ Cancel', routine === 'refresh' ? `tr_rf_${id}` : `tr_cl_${id}`));
-});
-
-bot.action(/^tr_param_(custom_[a-z0-9]+)_(c|r)_(\d{1,2})$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const idx = Number(ctx.match[3]);
-  const bot2 = customBotById(id);
-  const step = bot2?.routines?.[routine]?.[idx];
-  if (!step) { await ctx.answerCbQuery('Step nahi mila', { show_alert: true }).catch(() => {}); return; }
-  pending.set(String(ctx.from.id), { ts: Date.now(), action: 'custom_step_param_edit', botId: id, routine, kind: step.kind, idx });
-  const meta = customBots.STEP_KINDS[step.kind] || {};
-  await editOrSend(ctx, [
-    `✏️ <b>${esc(meta.label || step.kind)}</b> — naya value bhejo:`,
-    step.kind === 'wait' ? sub('100–30000 ms (jaise 2000)') : '',
-    step.kind === 'switch_bot' ? sub('Bot ka username (@ ke bina)') : '',
-    step.kind === 'click_button' ? sub('Button ka text jaisa screen par dikhta hai') : '',
-  ].filter(Boolean).join('\n'), trainBackRow('❌ Cancel', routine === 'refresh' ? `tr_rf_${id}` : `tr_cl_${id}`));
-});
-
-bot.action(/^tr_clear_(custom_[a-z0-9]+)_(c|r)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const bot2 = customBotById(id);
-  if (!bot2) { await ctx.answerCbQuery('Bot nahi mila', { show_alert: true }).catch(() => {}); return; }
-  const meta = customBots.ROUTINE_META[routine];
-  await editOrSend(ctx, section(`🧹 ${meta.label} saaf karein?`, [
-    `Saare ${bot2.routines[routine].length} steps delete ho jayenge.`,
-  ].join('\n')), [
-    [{ text: '🧹 Haan, saaf karo', callback_data: `tr_clear_yes_${id}_${routineKey(routine)}`, style: 'danger' }],
-    [{ text: '↩️ Wapas', callback_data: routine === 'refresh' ? `tr_rf_${id}` : `tr_cl_${id}`, style: 'primary' }],
-  ]);
-});
-
-bot.action(/^tr_clear_yes_(custom_[a-z0-9]+)_(c|r)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const r = customBots.clearRoutine(id, routine);
-  await ctx.answerCbQuery(r.ok ? '🧹 Saaf ho gaya' : 'Fail').catch(() => {});
-  const bot2 = customBots.getCustomBot(id);
-  if (bot2) await showTrainRoutine(ctx, bot2, routine);
-});
-
-// Built-in (ab tak coding kiya hua) training template → confirmable replace
-bot.action(/^tr_tmpl_(custom_[a-z0-9]+)_(c|r)_(hermes|chauhan)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await ctx.answerCbQuery().catch(() => {});
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const template = ctx.match[3];
-  const bot2 = customBotById(id);
-  if (!bot2) { await ctx.answerCbQuery('Bot nahi mila', { show_alert: true }).catch(() => {}); return; }
-  const steps = customBots.builtinTemplateSteps(routine, template);
-  await editOrSend(ctx, section('📋 Template lagayein?', [
-    `"${esc(customBots.BUILTIN_TEMPLATE_META[template]?.[routine] || template)}"`,
-    '',
-    ...steps.map((s, i) => `${i + 1}. ${esc(customBots.describeStep(s))}`),
-    '',
-    sub(`Current ${bot2.routines[routine].length} steps REPLACE ho jayenge.`),
-  ].join('\n')), [
-    [{ text: '✅ Template laga do', callback_data: `tr_tmpl_yes_${id}_${routineKey(routine)}_${template}`, style: 'success' }],
-    [{ text: '↩️ Wapas', callback_data: routine === 'refresh' ? `tr_rf_${id}` : `tr_cl_${id}`, style: 'primary' }],
-  ]);
-});
-
-bot.action(/^tr_tmpl_yes_(custom_[a-z0-9]+)_(c|r)_(hermes|chauhan)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  const id = ctx.match[1];
-  const routine = routineFromKey(ctx.match[2]);
-  const template = ctx.match[3];
-  const r = customBots.applyBuiltinTemplate(id, routine, template);
-  await ctx.answerCbQuery(r.ok ? '📋 Template lag gaya' : 'Fail').catch(() => {});
-  const bot2 = customBots.getCustomBot(id);
-  if (bot2) await showTrainRoutine(ctx, bot2, routine);
-});
-
-// ---- Live test (spare Telegram account se real bot ko message/click) ------
-async function runTrainTest(ctx, id, routine) {
-  const bot2 = customBotById(id);
-  if (!bot2) { await ctx.answerCbQuery('Bot nahi mila', { show_alert: true }).catch(() => {}); return; }
-  if (!(await requirePrivateTelegramChat(ctx, 'Training test'))) return;
-  if (isAutopilotRunning()) {
-    await ctx.answerCbQuery('⏳ Batch chal raha hai — test baad me karo (spare account busy hai).', { show_alert: true }).catch(() => {});
-    return;
-  }
-  if (telegramLoginFlow || telegramProviderStatus().loginInProgress) {
-    await ctx.answerCbQuery('⏳ Telegram login chal raha hai — pehle complete/cancel karo.', { show_alert: true }).catch(() => {});
-    return;
-  }
-  const status = telegramProviderStatus();
-  if (!status.configured) {
-    await ctx.answerCbQuery('⚙️ Telegram setup pending — pehle Add Telegram Account karo.', { show_alert: true }).catch(() => {});
-    return;
-  }
-  await ctx.answerCbQuery('🧪 Training test chal raha hai…').catch(() => {});
-  const meta = customBots.ROUTINE_META[routine];
-  await editOrSend(ctx, section(`🧪 Test ${meta.label} — ${bot2.name}`, [
-    `Spare account se <code>@${esc(bot2.username)}</code> ko training ke hisaab se message/click bhej raha hoon…`,
-    sub('Test REAL bot ko asli actions bhejta hai — claim test ek naya number nikaal sakta hai.'),
-  ].join('\n')), trainBackRow('↩️ Bot card', `tr_view_${id}`));
-  const ICON = { ok: '✅', skip: '⏭️', fail: '❌' };
-  try {
-    const r = await customRunner.testCustomBotRoutine({ botId: id, routine, phone: '', timeoutMs: 25_000 });
-    const stepLines = (r.steps || []).map((s) => `${ICON[s.status] || '•'} ${s.index}. ${esc(String(s.kind))} — ${esc(s.detail || '')}`);
-    const resultLines = [];
-    if (r.ok && r.card?.phone) {
-      resultLines.push('', field('📱 Number card', `<code>${esc(r.card.phone)}</code>${r.card.device ? ` · ${esc(r.card.device)}` : ''}`));
-    }
-    if (r.ok && r.code) resultLines.push('', field('🔢 OTP', `<code>${esc(r.code)}</code>`));
-    if (!r.ok) resultLines.push('', field('❌ Fail', esc(r.error || 'unknown')));
-    await editOrSend(ctx, section(r.ok ? `✅ ${meta.label} — PASS` : `❌ ${meta.label} — FAIL`, [
-      ...stepLines,
-      ...resultLines,
-      '',
-      sub(r.ok ? 'Training chal rahi hai. Batch me use karne ke liye bot card → "▶️ Batch ka OTP bot banao".'
-        : 'Jo step fail hua wahan se training fix karo (⚙️ Condition / fail-mode / ✏️ Text badlo).'),
-    ].join('\n')), [
-      [{ text: '📋 Claim', callback_data: `tr_cl_${id}`, style: 'primary' }, { text: '🔄 Refresh', callback_data: `tr_rf_${id}` }],
-      [{ text: '▶️ Batch ka OTP bot banao', callback_data: `tr_use_${id}`, style: 'success' }],
-      [{ text: '↩️ Bot card', callback_data: `tr_view_${id}`, style: 'primary' }],
-    ]);
-  } catch (error) {
-    await editOrSend(ctx, section('❌ Test crash', [
-      esc(shortTelegramLoginError(error)),
-      '',
-      sub('Session expire hua? Settings → Add Telegram Account se dobara login karo.'),
-    ].join('\n')), [
-      [{ text: '👤 Add Telegram Account', callback_data: 'ap_telegram_account', style: 'success' }],
-      [{ text: '↩️ Bot card', callback_data: `tr_view_${id}`, style: 'primary' }],
-    ]);
-  }
-}
-
-bot.action(/^tr_testc_(custom_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await runTrainTest(ctx, ctx.match[1], 'claim');
-});
-
-bot.action(/^tr_testr_(custom_[a-z0-9]+)$/, async (ctx) => {
-  if (!(await gate(ctx))) return;
-  await runTrainTest(ctx, ctx.match[1], 'refresh');
-});
-
-
 // Bulk Firebase add ka shared flow — manual chat text aur Upload TXT file
 // dono yahin se guzarte hain, taaki result message aur verify logic ek jaisa rahe.
 async function handleAddSourcesInput(ctx, inputText) {
@@ -5388,7 +4102,7 @@ bot.on('document', async (ctx) => {
     const { parseWinningCodes } = await loadGoldDropChecker();
     const codes = parseWinningCodes(new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/, ''));
     pending.delete(uid);
-    startGoldChecker(ctx, st.source, codes).catch(() => ctx.reply('⚠️ Code checker shuru nahi ho saka.').catch(() => {}));
+    startGoldChecker(ctx, codes).catch(() => ctx.reply('⚠️ Code checker shuru nahi ho saka.').catch(() => {}));
   } catch {
     // The Telegram file URL embeds the bot token: never echo the underlying error.
     await ctx.reply('File nahi padh paaya ya checker available nahi hai. Valid UTF-8 .txt bhejein aur build check karein.').catch(() => {});
@@ -5442,10 +4156,9 @@ bot.on('text', async (ctx) => {
     await ctx.reply(section('🍔 SWIGGY PRO KEY SAVE ✅', [
       `Key save ho gayi (…${esc(keyTail)}) — ab Swiggy Pro signup chal sakta hai.`,
       '',
-      'Neeche OTP bot chuno aur batch start karo:',
+      'Ab Firebase pool se batch start karo:',
     ].join('\n')), kb([
-      [{ text: '🐘 Hathi OTP Bot (@Hathi_otp_bot)', callback_data: 'ap_start_go_swiggy_hathi', style: 'success' }],
-      [{ text: '📨 Hermeshu OTP Bot (@HermeshuOTPROBOT)', callback_data: 'ap_start_go_swiggy_hermes', style: 'primary' }],
+      [{ text: '▶️ Firebase pool se start karo', callback_data: 'ap_start_go_swiggy_pro', style: 'success' }],
       [{ text: '↩️ Swiggy Pro', callback_data: 'ap_start_swiggy_pro', style: 'primary' }],
     ])).catch(() => {});
     return;
@@ -5484,10 +4197,9 @@ bot.on('text', async (ctx) => {
     await ctx.reply(section('🛒 ZEPTO PRO KEY SAVE ✅', [
       `Key save ho gayi (…${esc(keyTail)}) — ab Zepto Pro signup chal sakta hai.`,
       '',
-      'Neeche OTP bot chuno aur batch start karo:',
+      'Ab Firebase pool se batch start karo:',
     ].join('\n')), kb([
-      [{ text: '🐘 Hathi OTP Bot (@Hathi_otp_bot)', callback_data: 'ap_start_go_zepto_hathi', style: 'success' }],
-      [{ text: '📨 Hermeshu OTP Bot (@HermeshuOTPROBOT)', callback_data: 'ap_start_go_zepto_hermes', style: 'primary' }],
+      [{ text: '▶️ Firebase pool se start karo', callback_data: 'ap_start_go_zepto_pro', style: 'success' }],
       [{ text: '↩️ Zepto Pro', callback_data: 'ap_start_zepto_pro', style: 'primary' }],
     ])).catch(() => {});
     return;
@@ -5526,10 +4238,9 @@ bot.on('text', async (ctx) => {
     await ctx.reply(section('⚡ BLINKIT PRO KEY SAVE ✅', [
       `Key save ho gayi (…${esc(keyTail)}) — ab Blinkit Pro signup chal sakta hai.`,
       '',
-      'Neeche OTP bot chuno aur batch start karo:',
+      'Ab Firebase pool se batch start karo:',
     ].join('\n')), kb([
-      [{ text: '🐘 Hathi OTP Bot (@Hathi_otp_bot)', callback_data: 'ap_start_go_blinkit_hathi', style: 'success' }],
-      [{ text: '📨 Hermeshu OTP Bot (@HermeshuOTPROBOT)', callback_data: 'ap_start_go_blinkit_hermes', style: 'primary' }],
+      [{ text: '▶️ Firebase pool se start karo', callback_data: 'ap_start_go_blinkit_pro', style: 'success' }],
       [{ text: '↩️ Blinkit Pro', callback_data: 'ap_start_blinkit_pro', style: 'primary' }],
     ])).catch(() => {});
     return;
@@ -5541,7 +4252,7 @@ bot.on('text', async (ctx) => {
       const { parseWinningCodes } = await loadGoldDropChecker();
       const codes = parseWinningCodes(txt);
       pending.delete(uid);
-      startGoldChecker(ctx, st.source, codes).catch(() => ctx.reply('⚠️ Code checker shuru nahi ho saka.').catch(() => {}));
+      startGoldChecker(ctx, codes).catch(() => ctx.reply('⚠️ Code checker shuru nahi ho saka.').catch(() => {}));
     } catch (error) {
       await ctx.reply(`⚠️ ${String(error?.message || 'Invalid codes')}`).catch(() => {});
     }
@@ -5604,14 +4315,14 @@ bot.on('text', async (ctx) => {
       await ctx.reply('Target 1 se 100 tak ka poora number bhejein.').catch(() => {});
       return;
     }
-    if (goldDropRunning || isAutopilotRunning() || !telegramOtp.isTelegramOtpConfigured()) {
+    if (goldDropRunning || isAutopilotRunning() || !isFirebaseConfigured()) {
       pending.delete(uid);
-      await ctx.reply('Run chal raha hai ya Telegram OTP account configure nahi hai.').catch(() => {});
+      await ctx.reply('Run chal raha hai ya Firebase configure nahi hai.').catch(() => {});
       return;
     }
     pending.delete(uid);
     const card = await ctx.reply('🟡 Gold Drop shuru ho raha hai…');
-    startGoldDropRun(ctx, st.source, Number(txt), card.message_id).catch(error => {
+    startGoldDropRun(ctx, Number(txt), card.message_id).catch(error => {
       ctx.telegram.editMessageText(ctx.chat.id, card.message_id, undefined, `⚠️ ${String(error?.message || 'Run start failed')}`).catch(() => {});
     });
     return;
@@ -5619,7 +4330,6 @@ bot.on('text', async (ctx) => {
 
   if (st.action === 'gold_drop_bridge_target') {
     pending.delete(uid);
-    const source = st.source;
     // Target wala message chat se turant hatao.
     try {
       if (ctx.chat?.id && ctx.message?.message_id) {
@@ -5636,7 +4346,7 @@ bot.on('text', async (ctx) => {
     }
     try {
       const card = await ctx.reply('🤖 @rajafuckbot auto claim shuru ho raha hai…', kb([[{ text: '⏹ STOP', callback_data: 'gold_drop_stop' }]])).catch(() => null);
-      await startGoldDropBridgeAuto(ctx, source, target, card?.message_id).catch(error => {
+      await startGoldDropBridgeAuto(ctx, target, card?.message_id).catch(error => {
         console.error('[GoldDropBridge] auto run error:', error?.stack || error);
       });
     } catch (error) {
@@ -5647,11 +4357,6 @@ bot.on('text', async (ctx) => {
 
   // golddropai_bridge_target / capinput handlers REMOVED — owner rule
   // ke mutabik target/cap picker nahi hai, source chune se directly run shuru.
-
-  if (typeof st.action === 'string' && st.action.startsWith('custom_')) {
-    await handleCustomBotPending(ctx, st, txt);
-    return;
-  }
 
   if (st.action === 'telegram_login') {
     const flow = telegramLoginFlow;
@@ -5960,7 +4665,7 @@ function startTelegramWatchdog() {
       if (code === 401 || runtimeHealth.telegramApiFailures >= 3) {
         if (isAutopilotRunning()) {
           // Active batch ko Telegram UI/API ke jhatke par force-stop mat
-          // karo. Hermes/Swiggy ka kaam process ke andar jaari reh sakta
+          // karo. Swiggy ka kaam process ke andar jaari reh sakta
           // hai; restart sirf batch khatam honay ke baad watchdog karega.
           runtimeHealth.telegramApiFailures = 2;
           console.error('[FreshBot] Telegram API fail hai, lekin batch chal raha hai — restart batch ke baad tak deferred.');
@@ -6059,16 +4764,9 @@ try {
   console.warn('[FreshBot] Ledger trim skipped:', e?.message || e);
 }
 
-// Saved OTP bot (Hermes / HardXotp) boot par hi apply karo — taaki /diag,
-// Test Hermes aur batch — teeno ek hi bot dikhayen/chalayen.
-try {
-  const savedOtpBot = bs.getSetting('otpBotProfile');
-  if (savedOtpBot && savedOtpBot !== 'hermes') telegramOtp.setActiveOtpBotProfile(savedOtpBot);
-  else telegramOtp.setActiveOtpBotProfile(savedOtpBot || 'hermes');
-  console.log(`[FreshBot] 🤖 OTP bot: ${otpBotProfiles.getOtpBotProfile(savedOtpBot).username}`);
-} catch (e) {
-  console.warn('[FreshBot] OTP bot apply skipped:', e?.message || e);
-}
+// Number/OTP source hamesha Firebase pool hai (OTP bot system hata diya
+// gaya) — boot par koi bot apply nahi hota.
+console.log('[FreshBot] 🔥 Number/OTP source: Firebase (pool)');
 
 // Vault se owner ki Firebase list wapas aayi ho to reader par turant lagao —
 // warna first-try purani env DB reh jati hai aur 400+ saved sources bekaar.
@@ -6165,7 +4863,7 @@ async function maybeAutoResumeBatch() {
     console.log(`[FreshBot] 🔁 Auto-resume — pichhla batch ${mins} min pehle "${resume.lastEndReason || 'restart'}" par ruka tha; wapas shuru.`);
     await bot.telegram.sendMessage(chatId, section('🔁 Batch Auto-Resume', [
       `› Bot restart hua (${mins} min pehle), lekin batch adhura tha — ab <b>khud wapas</b> shuru kar raha hoon.`,
-      `› Pichhla end: <code>${esc(String(resume.lastEndReason || 'restart'))}</code> · target ${Number(resume.target) || 0} fresh · source ${esc(String(resume.sourceMode || 'firebase'))}`,
+      `› Pichhla end: <code>${esc(String(resume.lastEndReason || 'restart'))}</code> · target ${Number(resume.target) || 0} fresh · source Firebase pool`,
       `› Live card /status par milega. Band karna ho to ⏹ STOP dabao.`,
       sub('Auto-resume Settings → 🔁 Never-stop se off hota hai.'),
     ].join('\n')), kb([
@@ -6173,10 +4871,11 @@ async function maybeAutoResumeBatch() {
     ])).catch(() => {});
     void startAutopilot({
       userId: String(chatId),
-      sourceMode: resume.sourceMode || undefined,
-      numberSource: resume.sourceMode || undefined,
-      source: resume.sourceMode || undefined,
-      otpBot: resume.otp || '',
+      // Auto-resume bhi hamesha Firebase pool se (purana saved sourceMode
+      // 'telegram' ho to bhi ignore — OTP bot system khatam hai).
+      sourceMode: 'firebase',
+      numberSource: 'firebase',
+      source: 'firebase',
       target: Number(resume.target) || undefined,
       ui,
       autoResumedAt: Date.now(),

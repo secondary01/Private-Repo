@@ -2,8 +2,8 @@
 // telegram-account-roster.js — kai spare accounts, ek-ek karke use
 // ============================================================================
 // Aaj: ek bot = ek TELEGRAM_SESSION. Us account par kuch bhi ho jaye
-// (flood, session revoke, bot block) to poora bot chup ho jata hai — "ek
-// Hathi bot par saare accounts nahi chal rahe" wahi scene hai.
+// (flood, session revoke, bot block) to poora bot chup ho jata hai — ek
+// bot par saare accounts nahi chal rahe, wahi scene hai.
 //
 // Ab: kai accounts, aur har account ki apni sehat:
 //   TELEGRAM_SESSION    = account #1

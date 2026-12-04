@@ -102,7 +102,7 @@ console.log('— Engine flow (mock client) —');
   let sessionPayload = null;
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543210', 'e3'),
-    otpCfg: { otpBotProfile: 'hermes', telegramOtpTimeoutMs: 2000, telegramOtpRefreshMs: 500 },
+    otpCfg: { telegramOtpTimeoutMs: 2000, telegramOtpRefreshMs: 500 },
     sendSession: async (p) => { sessionPayload = p; return true; },
   });
   ok(r.ok === true && r.kind === 'fresh_new' && r.viaBlinkitPro === true, 'success → fresh_new viaBlinkitPro');
@@ -133,7 +133,7 @@ console.log('— Engine flow (mock client) —');
   mock.sendOtp = { success: false, detail: 'number blocked' };
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543211', 'e4'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   mock.sendOtp = prevSend;
   ok(r.ok === false && r.kind === 'blinkit_send_otp_fail' && /blocked/.test(r.reason), 'send-otp fail → blinkit_send_otp_fail');
@@ -152,7 +152,7 @@ console.log('— Engine flow (mock client) —');
   };
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543218', 'e4b'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   mock.sendOtp = prevSend;
   ok(r.ok === false && r.kind === 'skipped_already_registered', 'Account Found signal → skipped_already_registered');
@@ -169,7 +169,7 @@ console.log('— Engine flow (mock client) —');
   mock.sendOtp = { success: true, registered: true };
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543219', 'e4c'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   mock.sendOtp = prevSend;
   ok(r.ok === false && r.kind === 'skipped_already_registered', 'registered=true flag → skipped_already_registered');
@@ -184,7 +184,7 @@ console.log('— Engine flow (mock client) —');
   mock.sendOtp = { success: true, exists: true };
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543221', 'e4e'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   mock.sendOtp = prevSend;
   ok(r.ok === false && r.kind === 'skipped_already_registered', 'exists=true flag → skipped_already_registered');
@@ -199,7 +199,7 @@ console.log('— Engine flow (mock client) —');
   mock.sendOtp = { success: true, message: 'An existing account was found for this number. Please login instead.' };
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543222', 'e4f'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   mock.sendOtp = prevSend;
   ok(r.ok === false && r.kind === 'skipped_already_registered', 'existing account text → skipped_already_registered');
@@ -214,7 +214,7 @@ console.log('— Engine flow (mock client) —');
   mock.sendOtp = { success: true, message: 'This number is already registered on the platform.' };
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543223', 'e4g'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   mock.sendOtp = prevSend;
   ok(r.ok === false && r.kind === 'skipped_already_registered', 'number registered text → skipped_already_registered');
@@ -229,7 +229,7 @@ console.log('— Engine flow (mock client) —');
   mock.sendOtp = { success: true, sid: 's1', tid: 't1', device_id: 'd1' };
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543220', 'e4d'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   mock.sendOtp = prevSend;
   ok(r.ok === true && r.kind === 'fresh_new', 'normal send-otp response → flow aage chale (skip nahi)');
@@ -242,7 +242,7 @@ console.log('— Engine flow (mock client) —');
   _setBlinkitOtpPollForTests(async () => ({ code: '' }));
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543212', 'e5'),
-    otpCfg: { otpBotProfile: 'hermes', telegramOtpTimeoutMs: 1000, telegramOtpRefreshMs: 500 },
+    otpCfg: { telegramOtpTimeoutMs: 1000, telegramOtpRefreshMs: 500 },
   });
   ok(r.ok === false && r.kind === 'failed_otp_timeout', 'OTP miss → failed_otp_timeout');
 }
@@ -256,7 +256,7 @@ console.log('— Engine flow (mock client) —');
   mock.verify = { success: false, detail: 'otp expired' };
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543213', 'e6'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   mock.verify = prevVerify;
   ok(r.ok === false && r.kind === 'blinkit_verify_fail' && /expired/.test(r.reason), 'verify fail → blinkit_verify_fail');
@@ -270,7 +270,7 @@ console.log('— Engine flow (mock client) —');
   _setBlinkitOtpPollForTests(async () => ({ code: '333333' }));
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543214', 'e7'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   mock.exportFailStatus = 0;
   ok(r.ok === false && r.kind === 'blinkit_export_fail', 'export fail → blinkit_export_fail');
@@ -285,7 +285,7 @@ console.log('— Engine flow (mock client) —');
   mock.validateKey = { valid: false, detail: 'bad key' };
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543215', 'e8'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   mock.validateKey = prevKey;
   ok(r.ok === false && r.kind === 'blinkit_key_invalid', 'invalid key → blinkit_key_invalid (OTP bhejne se pehle rok)');
@@ -299,7 +299,7 @@ console.log('— Engine flow (mock client) —');
   _setBlinkitOtpPollForTests(async () => ({ code: '555555' }));
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543216', 'e9'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
     shouldAbort: () => true,
   });
   ok(r.ok === false && r.kind === 'aborted', 'abort → aborted');
@@ -313,7 +313,7 @@ console.log('— Engine flow (mock client) —');
   _setBlinkitOtpPollForTests(async () => ({ code: '666666' }));
   const r = await processSingleNumberViaBlinkitPro({
     entry: entry('9876543217', 'e10'),
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
     shouldSkip: () => true,
   });
   ok(r.ok === false && r.kind === 'manual_skip' && r.manualSkip === true, 'skip → manual_skip');
@@ -326,13 +326,13 @@ console.log('— Engine flow (mock client) —');
   _setBlinkitOtpPollForTests(async () => ({ code: '777777' }));
   const first = await processSingleNumberViaBlinkitPro({
     entry: { phone: '9123456780', id: 'e2' },
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   ok(first.ok === true, 'pehla number success (cooldown seed)');
   // Doosri baar same number — cooldown block hogi (ledger success mark ke baad).
   const second = await processSingleNumberViaBlinkitPro({
     entry: { phone: '9123456780', id: 'e2b' },
-    otpCfg: { otpBotProfile: 'hermes' },
+    otpCfg: {},
   });
   ok(second.ok === false && second.kind === 'deferred_number_cooldown', 'cooldown → deferred_number_cooldown');
 }

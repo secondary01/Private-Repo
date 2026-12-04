@@ -2,7 +2,7 @@
 // instance-shard.js — ek hi pool/proxy par kai bots, bina ladai
 // ============================================================================
 // Problem jo asal me hui: 4 instances ek hi Firebase pool + ek hi proxy list
-// + ek hi OTP bot par chal rahe the. Har instance wahi numbers uthata tha,
+// + ek hi number source par chal rahe the. Har instance wahi numbers uthata tha,
 // wahi proxies try karta tha, aur Swiggy ka per-IP rate-limit sabko ek saath
 // lagta tha — natija: "4 bot milkar 1 bot se bhi kam kaam".
 //
