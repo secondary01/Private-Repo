@@ -686,6 +686,7 @@ function sourcesCard(requestedPage = 0) {
     rows.push(nav);
   }
   rows.push([{ text: '➕ Add Firebase (Bulk)', callback_data: 'ap_src_add', style: 'success' }]);
+  rows.push([{ text: '⬇️ Download TXT', callback_data: 'ap_src_download' }, { text: '⬆️ Upload TXT', callback_data: 'ap_src_upload' }]);
   rows.push([{ text: '🗑 Delete All Firebase', callback_data: 'ap_src_delete_all', style: 'danger' }]);
   rows.push([{ text: '↩️ Settings', callback_data: 'ap_settings', style: 'primary' }]);
 
@@ -3302,6 +3303,48 @@ bot.action('ap_src_add', async (ctx) => {
   ].join('\n')), [[{ text: '↩️ Cancel', callback_data: 'ap_sources', style: 'primary' }]]);
 });
 
+// ⬇️ Download TXT — saare ACTIVE Firebase URLs ek .txt file me.
+// Auth wali line pipe format me likhi jati hai, taaki wahi file wapas
+// Upload TXT se daalne par auth bhi wapas aa jaye. File sirf owner ko
+// uske private chat me milti hai; secrets chat text me kabhi nahi likhe jate.
+bot.action('ap_src_download', async (ctx) => {
+  if (!(await gate(ctx))) return;
+  await ctx.answerCbQuery().catch(() => {});
+  const list = sources.listSources();
+  if (!list.length) {
+    await ctx.answerCbQuery('Koi Firebase add nahi hai.', { show_alert: true }).catch(() => {});
+    return;
+  }
+  const txt = list.map((s) => (s.auth ? `${s.url} | ${s.auth}` : s.url)).join('\n') + '\n';
+  const r = await sendSessionFile(ctx.chat.id, {
+    jsonText: txt,
+    filename: 'firebase-sources.txt',
+    caption: `🔥 Firebase Sources — ${list.length} ACTIVE`,
+  });
+  if (!r.ok) await ctx.reply('⚠️ TXT file nahi bhej paya — dobara try karein.').catch(() => {});
+});
+
+// ⬆️ Upload TXT — TXT file bhejo ya URLs chat me type karo, dono chalega.
+// Dono raaste ek hi pending action ('add_source') par aate hain, isliye
+// file wala raasta document handler me aur manual text wala raasta text
+// handler me same bulk-add flow se guzarta hai.
+bot.action('ap_src_upload', async (ctx) => {
+  if (!(await gate(ctx))) return;
+  if (await blockSourceChangeWhileRunning(ctx)) return;
+  await ctx.answerCbQuery().catch(() => {});
+  pending.set(String(ctx.from.id), { action: 'add_source' });
+  await editOrSend(ctx, section('⬆️ Upload TXT Firebase', [
+    `<b>TXT file bhejo</b> ya <b>URLs yahan chat me type karo</b> — dono se add ho jayega:`,
+    ``,
+    `• <b>TXT file:</b> har line pe ek Firebase URL — <code>https://xyz-default-rtdb.firebaseio.com/</code>`,
+    `• <b>Chat me:</b> ek ya bahut saare URLs ek saath type karo`,
+    `• Auth lage to usi line par pipe ke saath: <code>&lt;url&gt; | &lt;secret&gt;</code>`,
+    ``,
+    `✅ Add hote hi <b>saare ACTIVE</b> ho jayenge. Duplicate khud skip.`,
+    sub('Cancel ke liye /start dabao.'),
+  ].join('\n')), [[{ text: '↩️ Cancel', callback_data: 'ap_sources', style: 'primary' }]]);
+});
+
 // ---------------------------------------------------------------------------
 // 🔀 Proxy handlers — add (text input) / toggle / delete / rotation on-off
 // ---------------------------------------------------------------------------
@@ -5149,10 +5192,84 @@ bot.action(/^tr_testr_(custom_[a-z0-9]+)$/, async (ctx) => {
 });
 
 
+// Bulk Firebase add ka shared flow — manual chat text aur Upload TXT file
+// dono yahin se guzarte hain, taaki result message aur verify logic ek jaisa rahe.
+async function handleAddSourcesInput(ctx, inputText) {
+  const batchRunning = isAutopilotRunning();
+  const r = sources.addSourcesBulk(inputText, {
+    // Manual add ki purani aadat: naye group ka pehla URL first-try bane.
+    // Is se baaki sources inactive nahi hote — sab ACTIVE pool me rehte hain.
+    setFirstAsPrimary: !batchRunning,
+    applyReader: !batchRunning,
+  });
+
+  const lines = [];
+  if (r.added.length) {
+    lines.push(`✅ <b>${r.added.length} Firebase add ho gaye — sab ACTIVE.</b>`);
+    lines.push(...r.added.slice(0, 8).map((s) => `• <b>${esc(s.name)}</b> — <code>${esc(s.url.replace('https://', ''))}</code>`));
+    if (r.added.length > 8) lines.push(`• …aur <b>${r.added.length - 8}</b> Firebase`);
+  }
+  if (r.duplicates.length) {
+    lines.push(`↻ <b>${r.duplicates.length}</b> duplicate skip — woh pehle se ACTIVE thay.`);
+  }
+  if (r.invalid.length) {
+    lines.push(`⚠️ <b>${r.invalid.length}</b> entry add nahi hui:`);
+    lines.push(...r.invalid.slice(0, 3).map((x) => `• ${esc(x.error)}${x.input ? ` — <code>${esc(String(x.input).slice(0, 70))}</code>` : ''}`));
+    if (r.invalid.length > 3) lines.push(`• …aur ${r.invalid.length - 3} invalid entries`);
+  }
+  if (!r.added.length && !r.duplicates.length && !r.invalid.length) {
+    lines.push('❌ Koi Firebase URL nahi mila. Ek URL per line ya comma se alag karke bhejo.');
+  }
+  lines.push(`🔥 Total ab: <b>${r.total} ACTIVE Firebase</b> — Delete karne tak sab active rahenge.`);
+  if (batchRunning && r.added.length) {
+    lines.push('⏳ Batch chal raha hai — naye Firebase saved ACTIVE hain, lekin current OTP flow disturb kiye bina agle batch ke ACTIVE pool me aayenge.');
+  }
+
+  // Ek hi naya source ho to purani tarah turant verify bhi kar do. Bulk
+  // me 50+ DBs ko ek-ek test karne se bot be-wajah atak sakta hai; woh
+  // sab ACTIVE save ho chuke hain aur detail card se Verify ho sakte hain.
+  if (r.added.length === 1) {
+    const v = await sources.verifySource(r.added[0].id);
+    lines.push(v.ok
+      ? `🧪 Verify: reachable in ${v.ms}ms${v.topKeys?.length ? ` · keys: <code>${esc(v.topKeys.join(', '))}</code>` : ''}`
+      : `⚠️ Verify fail: ${esc(v.error)} — source phir bhi ACTIVE save hai; URL/auth check kar sakte ho.`);
+  } else if (r.added.length > 1) {
+    lines.push('🧪 Bulk auto-verify skip kiya taaki add turant complete ho — kisi source ko tap karke Verify kar sakte ho.');
+  }
+
+  await ctx.reply(
+    section(r.added.length ? '🔥 Firebase Sources Added' : '🔥 Firebase Add Result', lines.join('\n')),
+    kb([[{ text: '↩️ Sources', callback_data: 'ap_sources', style: 'primary' }]])
+  ).catch(() => {});
+  return r;
+}
+
 bot.on('document', async (ctx) => {
   const uid = String(ctx.from?.id);
   if (!hasAccess(ctx.from?.id) || ctx.chat?.type !== 'private') return;
   const st = pending.get(uid);
+  // Upload TXT raasta — TXT file se URLs auto-collect karo.
+  if (st?.action === 'add_source') {
+    const doc = ctx.message?.document;
+    if (!/\.txt$/i.test(doc?.file_name || '') || !doc?.file_size || doc.file_size > 512 * 1024) {
+      await ctx.reply('Sirf 512 KB tak ki .txt file bhejein.').catch(() => {});
+      return;
+    }
+    try {
+      const url = await ctx.telegram.getFileLink(doc.file_id);
+      const response = await fetch(String(url), { signal: AbortSignal.timeout(15000) });
+      if (!response.ok) throw new Error('File download failed');
+      const bytes = await response.arrayBuffer();
+      if (bytes.byteLength > 512 * 1024) throw new Error('File badi hai');
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/, '');
+      pending.delete(uid);
+      await handleAddSourcesInput(ctx, text);
+    } catch {
+      // The Telegram file URL embeds the bot token: never echo the underlying error.
+      await ctx.reply('File nahi padh paya. Valid UTF-8 .txt bhejein.').catch(() => {});
+    }
+    return;
+  }
   if (st?.action !== 'gold_checker_codes') return;
   const doc = ctx.message?.document;
   if (!/\.txt$/i.test(doc?.file_name || '') || !doc?.file_size || doc.file_size > 128 * 1024) {
@@ -5477,52 +5594,9 @@ bot.on('text', async (ctx) => {
 
   if (st.action === 'add_source') {
     pending.delete(uid);
-    const batchRunning = isAutopilotRunning();
-    const r = sources.addSourcesBulk(txt, {
-      // Manual add ki purani aadat: naye group ka pehla URL first-try bane.
-      // Is se baaki sources inactive nahi hote — sab ACTIVE pool me rehte hain.
-      setFirstAsPrimary: !batchRunning,
-      applyReader: !batchRunning,
-    });
-
-    const lines = [];
-    if (r.added.length) {
-      lines.push(`✅ <b>${r.added.length} Firebase add ho gaye — sab ACTIVE.</b>`);
-      lines.push(...r.added.slice(0, 8).map((s) => `• <b>${esc(s.name)}</b> — <code>${esc(s.url.replace('https://', ''))}</code>`));
-      if (r.added.length > 8) lines.push(`• …aur <b>${r.added.length - 8}</b> Firebase`);
-    }
-    if (r.duplicates.length) {
-      lines.push(`↻ <b>${r.duplicates.length}</b> duplicate skip — woh pehle se ACTIVE thay.`);
-    }
-    if (r.invalid.length) {
-      lines.push(`⚠️ <b>${r.invalid.length}</b> entry add nahi hui:`);
-      lines.push(...r.invalid.slice(0, 3).map((x) => `• ${esc(x.error)}${x.input ? ` — <code>${esc(String(x.input).slice(0, 70))}</code>` : ''}`));
-      if (r.invalid.length > 3) lines.push(`• …aur ${r.invalid.length - 3} invalid entries`);
-    }
-    if (!r.added.length && !r.duplicates.length && !r.invalid.length) {
-      lines.push('❌ Koi Firebase URL nahi mila. Ek URL per line ya comma se alag karke bhejo.');
-    }
-    lines.push(`🔥 Total ab: <b>${r.total} ACTIVE Firebase</b> — Delete karne tak sab active rahenge.`);
-    if (batchRunning && r.added.length) {
-      lines.push('⏳ Batch chal raha hai — naye Firebase saved ACTIVE hain, lekin current OTP flow disturb kiye bina agle batch ke ACTIVE pool me aayenge.');
-    }
-
-    // Ek hi naya source ho to purani tarah turant verify bhi kar do. Bulk
-    // me 50+ DBs ko ek-ek test karne se bot be-wajah atak sakta hai; woh
-    // sab ACTIVE save ho chuke hain aur detail card se Verify ho sakte hain.
-    if (r.added.length === 1) {
-      const v = await sources.verifySource(r.added[0].id);
-      lines.push(v.ok
-        ? `🧪 Verify: reachable in ${v.ms}ms${v.topKeys?.length ? ` · keys: <code>${esc(v.topKeys.join(', '))}</code>` : ''}`
-        : `⚠️ Verify fail: ${esc(v.error)} — source phir bhi ACTIVE save hai; URL/auth check kar sakte ho.`);
-    } else if (r.added.length > 1) {
-      lines.push('🧪 Bulk auto-verify skip kiya taaki add turant complete ho — kisi source ko tap karke Verify kar sakte ho.');
-    }
-
-    await ctx.reply(
-      section(r.added.length ? '🔥 Firebase Sources Added' : '🔥 Firebase Add Result', lines.join('\n')),
-      kb([[{ text: '↩️ Sources', callback_data: 'ap_sources', style: 'primary' }]])
-    ).catch(() => {});
+    // Manual chat-text raasta — TXT file wala raasta document handler se
+    // aata hai; dono handleAddSourcesInput se ek jaisa result dete hain.
+    await handleAddSourcesInput(ctx, txt);
     return;
   }
 
