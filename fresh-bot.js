@@ -1236,6 +1236,8 @@ bot.start(async (ctx) => {
     return;
   }
   await ctx.reply(startCard(), kb(isAutopilotRunning() ? stopRows() : startRows())).catch(() => {});
+  // Purana (stale) reply keyboard hatao — neeche wala keyboard ab nahi chahiye.
+  await ctx.reply('⌨️ Purana keyboard hata diya.', { reply_markup: { remove_keyboard: true } }).catch(() => {});
 });
 
 // 🛂 Access request — sirf OWNER approve/deny kar sakta hai.
@@ -2505,6 +2507,8 @@ bot.action('ap_home', async (ctx) => {
   const text = startCard();
   await ctx.editMessageText(text, kb(isAutopilotRunning() ? stopRows() : startRows()))
     .catch(async () => { await ctx.reply(text, kb(isAutopilotRunning() ? stopRows() : startRows())).catch(() => {}); });
+  // Purana (stale) reply keyboard hatao — neeche wala keyboard ab nahi chahiye.
+  await ctx.reply('⌨️ Purana keyboard hata diya.', { reply_markup: { remove_keyboard: true } }).catch(() => {});
 });
 
 // 🔍 Pro-X V3 Numbers/OTP — endpoints se live fetch, Refresh se dobara.
