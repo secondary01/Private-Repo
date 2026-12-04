@@ -305,18 +305,65 @@ export function _countDeviceOnlineStates(entries = []) {
   return counts;
 }
 
+// Parse diagnostics ke liye: phone jaisi field names jo _parseClientsPool
+// nahi padhta (mobNo/mobile/number/sims ke alawa). Sirf field NAMES collect
+// hote hain — values kabhi nahi.
+const PHONE_LIKE_FIELD = /phone|mobile|mob|msisdn|tel|sim|number|contact/i;
+const READ_CLIENT_PHONE_FIELDS = new Set(['mobno', 'mobile', 'number', 'sims']);
+let _lastClientsParseDiag = null;
+export function getLastClientsParseDiagnostics() {
+  if (!_lastClientsParseDiag) return null;
+  return {
+    ..._lastClientsParseDiag,
+    rejectReasons: { ..._lastClientsParseDiag.rejectReasons },
+    unreadPhoneFields: [..._lastClientsParseDiag.unreadPhoneFields],
+  };
+}
+
 export function _parseClientsPool(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  // Parse diagnostics — sirf field names + counts, kabhi phone values nahi.
+  // Gold Drop run silent fail hota tha (logs me kuch nahi); ab har pool load
+  // ke baad getLastPoolDiagnostics() se wajah dikhegi.
+  const diag = {
+    devices: 0,
+    parsed: 0,
+    rejectReasons: { noPhoneField: 0, normalizationFail: 0, nonObjectEntry: 0, clientsIsArray: 0 },
+    unreadPhoneFields: [],
+    simsNotArray: 0,
+  };
+  const unread = new Set();
+  const finish = (out) => {
+    diag.parsed = out.length;
+    diag.unreadPhoneFields = [...unread];
+    _lastClientsParseDiag = diag;
+    return out;
+  };
+  if (!raw || typeof raw !== 'object') return finish([]);
+  if (Array.isArray(raw)) {
+    diag.devices = raw.length;
+    diag.rejectReasons.clientsIsArray = raw.length;
+    return finish([]);
+  }
   const out = [];
   const seen = new Set();
 
   for (const [deviceId, c] of Object.entries(raw)) {
-    if (!c || typeof c !== 'object') continue;
+    if (!c || typeof c !== 'object') { diag.rejectReasons.nonObjectEntry++; continue; }
+    diag.devices++;
     const label = String(c.modelName || c.service_provider || '').trim();
     const onlineState = _clientOnlineState(c);
     const online = onlineState === null ? undefined : onlineState;
     const joined = String(c.joined || '').trim();
     const candidates = [c.mobNo, c.mobile, c.number, ...(Array.isArray(c.sims) ? c.sims.map((s) => s?.phoneNumber) : [])];
+    // Phone jaisi field jo parser nahi padhta — sirf FIELD KA NAAM log hoga,
+    // value kabhi nahi (kisi aur ka number dekhna/copy karna mana hai).
+    for (const key of Object.keys(c)) {
+      const low = String(key).toLowerCase();
+      if (PHONE_LIKE_FIELD.test(key) && !READ_CLIENT_PHONE_FIELDS.has(low) && unread.size < 10) unread.add(key);
+    }
+    if (c.sims !== undefined && c.sims !== null && !Array.isArray(c.sims)) diag.simsNotArray++;
+    const hasCandidate = candidates.some((v) => v !== null && v !== undefined && String(v).trim() !== '');
+    const beforeCount = out.length;
 
     const localSeen = new Set();
     for (const rawNum of candidates) {
@@ -336,8 +383,12 @@ export function _parseClientsPool(raw) {
         noPatch: true,       // devices ke status field ko KABHI overwrite mat karo
       });
     }
+    if (out.length === beforeCount) {
+      if (!hasCandidate) diag.rejectReasons.noPhoneField++;
+      else diag.rejectReasons.normalizationFail++;
+    }
   }
-  return out;
+  return finish(out);
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +424,19 @@ export async function findDeviceIdsForPhone(phone) {
   }
 }
 
+// Aakhri pool load ka diagnostic summary — source host, counts, reject
+// wajah (field names + counts only, kabhi phone values nahi). Gold Drop /
+// batch ke silent "pool khali" fail ko logs me dikhane ke liye.
+let _lastPoolDiag = null;
+export function getLastPoolDiagnostics() {
+  if (!_lastPoolDiag) return null;
+  return {
+    ..._lastPoolDiag,
+    rejectReasons: { ...(_lastPoolDiag.rejectReasons || {}) },
+    unreadPhoneFields: [...(_lastPoolDiag.unreadPhoneFields || [])],
+  };
+}
+
 // ---------------------------------------------------------------------------
 // listPoolNumbers — clients (default) ya legacy numbers path
 // ---------------------------------------------------------------------------
@@ -383,6 +447,23 @@ export async function listPoolNumbers({ useCacheIndex = false, timeoutMs = 30_00
   if (existing) return existing;
 
   const job = (async () => {
+    const diag = {
+      sourceHost: '',
+      forcedLegacy: Boolean(forcedLegacy),
+      clientsFetched: 0,
+      clientsIsArray: false,
+      clientsParsed: 0,
+      fellBackToLegacy: false,
+      legacyFetched: 0,
+      legacyParsed: 0,
+      rejectReasons: {},
+      unreadPhoneFields: [],
+      simsNotArray: 0,
+      nonObjectEntries: 0,
+      error: '',
+    };
+    try { diag.sourceHost = new URL(baseUrl()).hostname; } catch { diag.sourceHost = ''; }
+    const finish = (pool) => { _lastPoolDiag = diag; return pool; };
     if (!forcedLegacy) {
       const clientsPath = _source?.clientsPath || env('FIREBASE_CLIENTS_PATH', 'clients');
       let raw = null;
@@ -393,23 +474,47 @@ export async function listPoolNumbers({ useCacheIndex = false, timeoutMs = 30_00
         // 404 par legacy fallback do; timeout/network/401/423 (deactivated)
         // ko chhupa kar "pool khali" mat banao — caller ko exact wajah mile
         // aur autopilot agla enabled Firebase source try kar sake.
-        if (!/Firebase 404\b/.test(String(e?.message || ''))) throw e;
+        if (!/Firebase 404\b/.test(String(e?.message || ''))) {
+          diag.error = String(e?.message || e).slice(0, 160);
+          _lastPoolDiag = diag;
+          throw e;
+        }
         raw = null;
       }
       if (raw && typeof raw === 'object') {
+        diag.clientsFetched = Array.isArray(raw) ? raw.length : Object.keys(raw).length;
+        diag.clientsIsArray = Array.isArray(raw);
         const pool = _parseClientsPool(raw);
+        diag.clientsParsed = pool.length;
+        const cd = getLastClientsParseDiagnostics();
+        if (cd) {
+          diag.rejectReasons = cd.rejectReasons;
+          diag.unreadPhoneFields = cd.unreadPhoneFields;
+          diag.simsNotArray = cd.simsNotArray;
+          diag.nonObjectEntries = cd.rejectReasons.nonObjectEntry || 0;
+        }
         if (pool.length) {
           rebuildIndex(pool);
-          return pool;
+          return finish(pool);
         }
       }
+      diag.fellBackToLegacy = true;
     }
 
     const legacyPath = _source?.numbersPath || env('FIREBASE_NUMBERS_PATH', 'numbers');
-    const legacyRaw = await fbGet(legacyPath, {}, timeoutMs, { retries: 1 });
+    let legacyRaw;
+    try {
+      legacyRaw = await fbGet(legacyPath, {}, timeoutMs, { retries: 1 });
+    } catch (e) {
+      diag.error = String(e?.message || e).slice(0, 160);
+      _lastPoolDiag = diag;
+      throw e;
+    }
+    diag.legacyFetched = Array.isArray(legacyRaw) ? legacyRaw.length : (legacyRaw && typeof legacyRaw === 'object' ? Object.keys(legacyRaw).length : 0);
     const pool = _parsePool(legacyRaw);
+    diag.legacyParsed = pool.length;
     rebuildIndex(pool);
-    return pool;
+    return finish(pool);
   })();
 
   _inFlightPool.set(sourceKey, job);

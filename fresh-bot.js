@@ -64,7 +64,7 @@ const {
   numberDecisionWindowMs,
   setAutopilotNeverStop,
 } = await import('./autopilot-engine.js');
-const { isFirebaseConfigured, firebaseSetupHintLines, listPoolNumbers, fetchOtpCandidates, snapshotSeenOtpState, _countDeviceOnlineStates } = await import('./firebase-numbers.js');
+const { isFirebaseConfigured, firebaseSetupHintLines, listPoolNumbers, fetchOtpCandidates, snapshotSeenOtpState, _countDeviceOnlineStates, getLastPoolDiagnostics } = await import('./firebase-numbers.js');
 const { findFreshGoldDropReward } = await import('./gold-drop-rewards.js');
 const telegramOtp = await import('./telegram-otp-source.js');
 const { classifyTelegramError } = await import('./telegram-account-health.js');
@@ -1608,15 +1608,71 @@ bot.command('session', async (ctx) => {
 // Spare Telegram account sirf @rajafuckbot / @GoldDropAi se baat karne ke
 // liye use hota hai (bridge modules ke andar) — number/OTP ke liye nahi.
 // ---------------------------------------------------------------------------
-async function getNextFirebasePoolNumber(excludePhones = []) {
-  const pool = await listPoolNumbers();
+// Gold Drop number pick — pehle sirf first-try source dekhta tha, isliye
+// ek khaali Default DB par poora run ruk jata tha ("koi fresh number nahi
+// mila"). Ab run-scoped cursor se saare run sources (listRunSources order)
+// try hote hain — batch ke loadInitialPool jaisa. Jis source se number
+// mila, wahi source applied rehta hai (OTP polling usi DB se hoti hai);
+// run khatam hone par startGoldDropRun ke finally me first-try wapas apply
+// hota hai. poolCursor na mile to purana single-source behaviour (bridges /
+// code-checker wahi use karte hain — unka behaviour nahi badla).
+async function getNextFirebasePoolNumber(excludePhones = [], poolCursor = null) {
   const excluded = new Set((excludePhones || []).map((p) => String(p).replace(/\D/g, '').slice(-10)));
-  const entry = (pool || []).find((e) => {
+  const pickFromPool = (pool) => (pool || []).find((e) => {
     const phone = String(e?.phone || '').replace(/\D/g, '').slice(-10);
     return /^[6789]\d{9}$/.test(phone) && !excluded.has(phone);
   });
-  if (!entry) throw new Error('Firebase pool me koi fresh number nahi mila');
-  return { phone: String(entry.phone).replace(/\D/g, '').slice(-10) };
+  // Har source ke baad ek line: kitne devices mile, kitne number bane, kyun
+  // reject hue (field names + counts only — phone values kabhi log nahi).
+  const logPoolDiag = (label) => {
+    try {
+      const d = getLastPoolDiagnostics();
+      if (!d) return;
+      const rejects = Object.entries(d.rejectReasons || {}).filter(([, n]) => n > 0).map(([k, n]) => `${k}:${n}`).join(', ');
+      console.log(
+        `[GoldDrop] Pool ${label}: clients ${d.clientsFetched} → ${d.clientsParsed} numbers`
+        + (d.fellBackToLegacy ? ` · legacy ${d.legacyFetched} → ${d.legacyParsed}` : '')
+        + (rejects ? ` · reject {${rejects}}` : '')
+        + (d.unreadPhoneFields?.length ? ` · unread fields: ${d.unreadPhoneFields.join(', ')}` : '')
+        + (d.simsNotArray ? ` · sims-not-array:${d.simsNotArray}` : '')
+      );
+    } catch {}
+  };
+  if (!poolCursor || !Array.isArray(poolCursor.sources) || !poolCursor.sources.length) {
+    const pool = await listPoolNumbers();
+    logPoolDiag('first-try');
+    const entry = pickFromPool(pool);
+    if (!entry) throw new Error('Firebase pool me koi fresh number nahi mila');
+    return { phone: String(entry.phone).replace(/\D/g, '').slice(-10) };
+  }
+  const runSources = poolCursor.sources;
+  let loadedAny = false;
+  let lastError = '';
+  let tried = 0;
+  for (; poolCursor.index < runSources.length; poolCursor.index++) {
+    const src = runSources[poolCursor.index];
+    const host = (() => { try { return new URL(String(src?.url || '')).hostname; } catch { return ''; } })();
+    const label = `source ${poolCursor.index + 1}/${runSources.length} (${src?.name || host || 'unknown'})`;
+    try {
+      sources.applySourceForRun(src);
+      const pool = await listPoolNumbers();
+      loadedAny = true;
+      tried++;
+      logPoolDiag(label);
+      const entry = pickFromPool(pool);
+      if (entry) {
+        console.log(`[GoldDrop] Pool ${label}: number mila — OTP polling isi source se hogi.`);
+        return { phone: String(entry.phone).replace(/\D/g, '').slice(-10) };
+      }
+    } catch (e) {
+      lastError = String(e?.message || e);
+      tried++;
+      console.warn(`[GoldDrop] Pool ${label} fail: ${lastError.slice(0, 160)}`);
+    }
+  }
+  console.warn(`[GoldDrop] Pool scan khatam: ${tried} source(s) try kiye, koi usable number nahi mila.`);
+  if (!loadedAny && lastError) throw new Error(lastError);
+  throw new Error('Firebase pool me koi fresh number nahi mila');
 }
 
 // Firebase inbox se Gold Drop OTP (6-digit, Swiggy sender ko chhod kar).
@@ -2079,6 +2135,21 @@ async function startGoldDropRun(ctx, target, cardMessageId) {
   const run = { owner: String(ctx.from.id), chatId: ctx.chat.id, target, count: 0, stop: false, stage: 'Shuru ho raha hai', phone: '', codes: new Set(), exhaustedPhones: new Set() };
   goldDropRunning = true;
   goldDropRun = run;
+  // Gold Drop pool scan: saare run sources try honge (first-try pehle).
+  // Cursor run-scoped hai — jis source se number mila, wahi applied rehta
+  // hai taaki OTP polling usi DB se ho; khatam hone par finally me
+  // first-try wapas apply hota hai.
+  let poolCursor = null;
+  try {
+    const runSources = sources.listRunSources();
+    if (Array.isArray(runSources) && runSources.length) {
+      poolCursor = { sources: runSources, index: 0 };
+      console.log(`[GoldDrop] Pool scan: ${runSources.length} Firebase source(s) try karenge (pehla: ${runSources[0]?.name || 'first-try'}).`);
+    }
+  } catch (e) {
+    console.warn('[GoldDrop] listRunSources fail — single-source mode:', e?.message || e);
+    poolCursor = null;
+  }
   const render = async (stage, finished = false, securityCheck = false) => {
     run.stage = stage;
     const text = section('🟡 Gold Drop', [
@@ -2113,7 +2184,7 @@ async function startGoldDropRun(ctx, target, cardMessageId) {
     while (run.count < target && !run.stop) {
       run.phone = '';
       await render('Firebase pool se number le raha hoon');
-      const entry = await getNextFirebasePoolNumber([...run.exhaustedPhones]);
+      const entry = await getNextFirebasePoolNumber([...run.exhaustedPhones], poolCursor);
       checkStop();
       const phone = String(entry?.phone || '').replace(/\D/g, '').slice(-10);
       if (!/^[6789]\d{9}$/.test(phone)) throw new Error('Firebase pool se valid mobile nahi mila');
@@ -2204,6 +2275,7 @@ async function startGoldDropRun(ctx, target, cardMessageId) {
       : `⚠️ Ruka: ${String(error?.message || 'Unknown error').slice(0, 160)}`;
     await render(status, true, securityCheck);
   } finally {
+    try { sources.applyActiveSource(); } catch {} // first-try source wapas
     goldDropRun = null;
     goldDropRunning = false;
   }
