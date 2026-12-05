@@ -229,11 +229,17 @@ export async function runBigCityOfferClaim({
   const cfg = { ...bigCityOfferBridgeConfig(), ...(config || {}) };
   const cleanPhone = normalizeBigCityOfferPhone(phone);
 
+  // Number kab @Bigcityofferbot ko bheja gaya? Caller (bot.js) number ko
+  // "used" sirf tab mark karta hai jab ye true ho — bhejne se pehle fail
+  // (/start/menu/Claim Reward/number prompt) ho to number fresh rehta hai,
+  // warna chhota pool bekaar jal jata hai (30-din ledger).
+  let numberSent = false;
+
   if (!isBigCityOfferPhoneValid(cleanPhone)) {
-    return { ok: false, kind: 'failed_invalid_phone', phone: cleanPhone, reason: '10-digit valid mobile number chahiye (6/7/8/9 se shuru)' };
+    return { ok: false, kind: 'failed_invalid_phone', phone: cleanPhone, numberSent: false, reason: '10-digit valid mobile number chahiye (6/7/8/9 se shuru)' };
   }
   if (typeof otpProvider !== 'function') {
-    return { ok: false, kind: 'no-otp-provider', phone: cleanPhone, reason: 'OTP provider missing — Firebase inbox se code lane ke liye' };
+    return { ok: false, kind: 'no-otp-provider', phone: cleanPhone, numberSent: false, reason: 'OTP provider missing — Firebase inbox se code lane ke liye' };
   }
 
   const changedOrNew = (m, base) => {
@@ -296,6 +302,10 @@ export async function runBigCityOfferClaim({
         ].join('\n'));
         const numBefore = screenSignature(await chat.screens(6));
         await chat.send(cleanPhone);
+        // Yahan se number @Bigcityofferbot ko bheja ja chuka hai — iske
+        // baad ka har outcome (todayLimit/otpMiss/invalidOtp/timeout/
+        // claim_done) number-used maana jayega.
+        numberSent = true;
 
         chat.setPhase('otp-dispatch');
         const dispatched = await chat.waitFor({
@@ -318,8 +328,8 @@ export async function runBigCityOfferClaim({
           if (term) return { terminal: term };
           throw error;
         });
-        if (dispatched?.todayLimit) return { kind: 'todayLimit', reason: 'TODAY LIMIT REACHED — is number ki aaj ki limit khatam' };
-        if (dispatched?.terminal) return { kind: 'terminal', term: dispatched.terminal };
+        if (dispatched?.todayLimit) return { kind: 'todayLimit', numberSent, reason: 'TODAY LIMIT REACHED — is number ki aaj ki limit khatam' };
+        if (dispatched?.terminal) return { kind: 'terminal', numberSent, term: dispatched.terminal };
 
         // OTP lao (Firebase SMS inbox se) aur bhejo — MANDATORY step.
         chat.setPhase('otp-wait');
@@ -342,6 +352,7 @@ export async function runBigCityOfferClaim({
           await cancelClaim(chat);
           return {
             kind: 'otpMiss',
+            numberSent,
             reason: otp?.error || 'Firebase SMS inbox me code nahi mila — claim terminate',
           };
         }
@@ -360,12 +371,12 @@ export async function runBigCityOfferClaim({
         }).catch(() => null);
 
         if (outcome?.terminal) {
-          return { kind: outcome.terminal.kind, term: outcome.terminal };
+          return { kind: outcome.terminal.kind, numberSent, term: outcome.terminal };
         }
         const now = await chat.screens(8, { fresh: true }).catch(() => []);
         const term = classifyTerminal(now);
-        if (term) return { kind: term.kind, term };
-        return { kind: 'timeout', reason: 'Claim result screen time-out me nahi aayi' };
+        if (term) return { kind: term.kind, numberSent, term };
+        return { kind: 'timeout', numberSent, reason: 'Claim result screen time-out me nahi aayi' };
       };
 
       const cancelClaim = async () => {
@@ -441,6 +452,7 @@ export async function runBigCityOfferClaim({
             ok: true,
             kind: 'claim_done',
             phone: cleanPhone,
+            numberSent,
             username: cfg.username,
             reward,
             rewardWon: isBigCityOfferRewardWon(reward) ? 1 : 0,
@@ -454,16 +466,17 @@ export async function runBigCityOfferClaim({
             ok: false,
             kind: 'today_limit',
             phone: cleanPhone,
+            numberSent,
             reason: 'TODAY LIMIT REACHED — is number ki aaj ki limit khatam, agla number try karein',
           };
         }
 
         if (outcome.kind === 'otpMiss') {
-          return { ok: false, kind: 'failed_otp_miss', phone: cleanPhone, reason: outcome.reason };
+          return { ok: false, kind: 'failed_otp_miss', phone: cleanPhone, numberSent, reason: outcome.reason };
         }
 
         if (outcome.kind === 'timeout') {
-          return { ok: false, kind: 'failed_claim', phone: cleanPhone, reason: outcome.reason };
+          return { ok: false, kind: 'failed_claim', phone: cleanPhone, numberSent, reason: outcome.reason };
         }
 
         // invalid OTP — same number ek baar retry (fresh OTP).
@@ -488,6 +501,7 @@ export async function runBigCityOfferClaim({
           ok: false,
           kind: 'invalid_otp',
           phone: cleanPhone,
+          numberSent,
           reason: 'Doosri baar bhi INVALID OTP aa raha hai — claim cancelled, number chhod diya',
         };
       }
@@ -495,9 +509,13 @@ export async function runBigCityOfferClaim({
 
     if (typeof createChat === 'function') {
       const chat = await createChat(cfg);
-      return runWithChat(chat);
+      // Await ZAROORI hai — bina await ke runWithChat ka throw (menu
+      // timeout, Claim Reward missing, send fail) outer catch ko bypass
+      // kar deta hai aur poora claim loop abort ho jata hai, ek number
+      // ke baad agla number try hi nahi hota.
+      return await runWithChat(chat);
     }
-    return withBridgeClient(async ({ client }) => {
+    return await withBridgeClient(async ({ client }) => {
       const chat = new BridgeChat(cfg.username, { buttonRole: bigCityOfferButtonRole });
       await chat.connect(client);
       return runWithChat(chat);
@@ -505,12 +523,13 @@ export async function runBigCityOfferClaim({
   } catch (error) {
     const aborted = /aborted|owner ne stop/i.test(String(error?.message || ''));
     if (aborted) {
-      return { ok: false, kind: 'aborted', phone: cleanPhone, reason: 'Owner ne STOP kiya' };
+      return { ok: false, kind: 'aborted', phone: cleanPhone, numberSent, reason: 'Owner ne STOP kiya' };
     }
     return {
       ok: false,
       kind: 'failed_claim',
       phone: cleanPhone,
+      numberSent,
       reason: String(error?.message || error).slice(0, 240),
     };
   }

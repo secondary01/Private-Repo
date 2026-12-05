@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadStore } from '../src/store.js';
 import { createPoolCursor, getNextNumber, listPoolNumbers, parseClientsPool, getLastClientsParseDiagnostics } from '../src/firebase-pool.js';
+import { recordSourceResult, listQuarantinedSources } from '../src/firebase-sources.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'gd-pool-'));
 loadStore(dir);
@@ -118,6 +119,34 @@ test('cursor — deactivated DB (423) skip karke agla try karta hai', async () =
   const r = await getNextNumber({ excludePhones: [], poolCursor: cursor });
   assert.equal(r.phone, '9876500020');
   assert.equal(r.source.id, 'src_b');
+});
+
+test('listPoolNumbers — khali-but-loaded source healthy, quarantine nahi hota', async () => {
+  // BUG: pehle load safal + pool khali ho to bhi source fail gina jata
+  // tha (ok = pool.length > 0) → 2 khali load = 30-min quarantine →
+  // run list chhoti ho jati thi, "number fetch nahi ho raha" dikhta tha.
+  // Health reset — pehle wale tests (423 test) se state na chale.
+  recordSourceResult('src_a', { ok: true });
+  recordSourceResult('src_b', { ok: true });
+  installMockFetch([
+    ['db-a-default-rtdb.firebaseio.com/clients.json', {}],
+    ['db-a-default-rtdb.firebaseio.com/numbers.json', null],
+    ['db-b-default-rtdb.firebaseio.com/clients.json', { status: 423, body: 'database has been deactivated' }],
+    ['db-b-default-rtdb.firebaseio.com/numbers.json', { status: 423, body: 'database has been deactivated' }],
+  ]);
+  const srcA = { id: 'src_a', url: 'https://db-a-default-rtdb.firebaseio.com', clientsPath: 'clients', messagesPath: 'messages', numbersPath: '', smsPath: 'sms', otpPath: 'otp' };
+  const srcB = { id: 'src_b', url: 'https://db-b-default-rtdb.firebaseio.com', clientsPath: 'clients', messagesPath: 'messages', numbersPath: '', smsPath: 'sms', otpPath: 'otp' };
+  // Do khali load — pehle wale code me isse quarantine lag jata.
+  assert.deepEqual(await listPoolNumbers(srcA), []);
+  assert.deepEqual(await listPoolNumbers(srcA), []);
+  const healthA = getStore().health['src_a'];
+  assert.ok(healthA && healthA.lastOkAt > 0, 'khali-but-loaded source ki lastOkAt set honi chahiye');
+  assert.equal(healthA.quarantinedUntil, 0, 'khali source quarantine nahi honi chahiye');
+  assert.ok(!listQuarantinedSources().some((s) => s.id === 'src_a'), 'src_a quarantine list me nahi');
+  // Control: asal 423 fail ab bhi quarantine karta hai.
+  await assert.rejects(listPoolNumbers(srcB), /423/);
+  await assert.rejects(listPoolNumbers(srcB), /423/);
+  assert.ok(listQuarantinedSources().some((s) => s.id === 'src_b' && s.deactivated === true), '423 source quarantine hona chahiye');
 });
 
 test('listPoolNumbers — legacy numbers node fallback', async () => {

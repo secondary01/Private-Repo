@@ -228,7 +228,10 @@ export async function listPoolNumbers(source, { timeoutMs = 30_000 } = {}) {
       diag.skippedUsed = pdiag.skippedUsed || 0;
       diag.error = pdiag.error || '';
       rebuildIndex(pool, source.id);
-      recordSourceResult(source.id, { ok: pool.length > 0 });
+      // Load safal = healthy — pool khali ho to bhi fail nahi. Khali
+      // source ko fail ginna (pehle: ok = pool.length > 0) use 30-min
+      // quarantine me daal deta tha, jabki wo load ho raha tha.
+      recordSourceResult(source.id, { ok: true });
       return finish(pool);
     } catch (e) {
       diag.prox = true;
@@ -292,7 +295,10 @@ export async function listPoolNumbers(source, { timeoutMs = 30_000 } = {}) {
   const pool = parseLegacyPool(legacyRaw);
   diag.legacyParsed = pool.length;
   rebuildIndex(pool, source.id);
-  recordSourceResult(source.id, { ok: pool.length > 0 });
+  // Load safal = healthy — pool khali ho to bhi fail nahi (upar prox
+  // branch jaisa). Khali source ko fail ginna use bekaar quarantine
+  // karta tha aur run list chhoti kar deta tha.
+  recordSourceResult(source.id, { ok: true });
   return finish(pool);
 }
 

@@ -115,7 +115,9 @@ function makeFakeClient({ mode = 'success' } = {}) {
       sent.push(text);
       pushOut(text);
       if (text === '/start') {
-        pushBot('🎉 WELCOME BACK, @admin!\n📊 BOT STATISTICS — TODAY OTP: 675 · TODAY WINS: 149', menuButtons);
+        if (mode !== 'noStart') {
+          pushBot('🎉 WELCOME BACK, @admin!\n📊 BOT STATISTICS — TODAY OTP: 675 · TODAY WINS: 149', menuButtons);
+        }
       } else if (text === 'Claim Reward') {
         pushBot('📱 ENTER MOBILE NUMBER', [[cancelBtn]]);
       } else if (/^[6789]\d{9}$/.test(text)) {
@@ -168,6 +170,7 @@ test('full claim flow — success (fake client)', async () => {
     });
     assert.equal(res.ok, true);
     assert.equal(res.kind, 'claim_done');
+    assert.equal(res.numberSent, true, 'number bheja gaya — used mark hona chahiye');
     assert.equal(res.reward, 'BETTER LUCK NEXT TIME');
     assert.equal(res.rewardWon, 0);
     assert.ok(fake.sent.includes('/start'));
@@ -191,9 +194,43 @@ test('full claim flow — today limit (fake client)', async () => {
     });
     assert.equal(res.ok, false);
     assert.equal(res.kind, 'today_limit');
+    assert.equal(res.numberSent, true, 'today-limit bhi number bhejne ke baad hi aata hai');
   } finally {
     setBridgeClientOverrideForTests(null);
   }
+});
+
+test('numberSent flag — bhejne se pehle fail ho to false (menu hi nahi aaya)', async () => {
+  const fake = makeFakeClient({ mode: 'noStart' });
+  setBridgeClientOverrideForTests(fake);
+  try {
+    const res = await runBigCityOfferClaim({
+      phone: '9876543210',
+      otpProvider: async () => ({ code: '123456' }),
+      otpWatermark: async () => ({ ids: new Set(), codes: new Set() }),
+      report: async () => {},
+      config: fastConfig,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.kind, 'failed_claim', 'menu timeout → failed_claim');
+    assert.equal(res.numberSent, false, 'number kabhi bheja hi nahi gaya — fresh rehna chahiye');
+    assert.ok(!fake.sent.includes('9876543210'), 'number send hi nahi hua');
+  } finally {
+    setBridgeClientOverrideForTests(null);
+  }
+});
+
+test('numberSent flag — invalid phone par false (bina client ke)', async () => {
+  const res = await runBigCityOfferClaim({
+    phone: '123',
+    otpProvider: async () => ({ code: '123456' }),
+    otpWatermark: async () => ({ ids: new Set(), codes: new Set() }),
+    report: async () => {},
+    config: fastConfig,
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.kind, 'failed_invalid_phone');
+  assert.equal(res.numberSent, false);
 });
 
 test('full claim flow — invalid OTP then retry success (fake client)', async () => {

@@ -542,7 +542,16 @@ export function createBot() {
       });
       bridgeStatus.phase = res.ok ? 'done' : 'failed';
       bridgeStatus.lastError = res.ok ? '' : String(res.reason || '');
-      markPhoneUsed(phone);
+      // Number "used" sirf tab jab wo @Bigcityofferbot ko bheja gaya ho
+      // (res.numberSent). Bhejne se pehle fail (/start/menu/Claim Reward/
+      // number prompt timeout) ho to number fresh rehta hai — 30-din
+      // ledger me mat daalo, warna chhota pool (abhi ~15 numbers) bekaar
+      // jal jata hai aur "number fetch nahi ho raha" dikhta hai.
+      if (res.numberSent) {
+        markPhoneUsed(phone);
+      } else {
+        console.log(`[Bot] 🏙️ number ${phone} bheja hi nahi gaya (${res.kind}) — fresh rehta hai, ledger me nahi daala`);
+      }
       recordClaimResult({ ok: res.ok, rewardWon: (res.rewardWon || 0) > 0, reward: res.reward || '', error: res.ok ? '' : res.reason || '' });
       return res;
     };
