@@ -110,6 +110,10 @@ const goldDropBridge = await import('./gold-drop-bridge.js');
 // 🤖 Gold Drop AI bot (@GoldDropAi — "It's ✌️ Life") se jodne wala bridge —
 // CLAIM REWARD flow me number aur OTP dono Firebase pool se aate hain.
 const goldDropAiBridge = await import('./golddropai-bridge.js');
+// 🏙️ Big City Offer bot (@Bigcityofferbot — official Gold Drop bot, owner ke
+// screen recording wala flow) se jodne wala bridge — CLAIM REWARD → number →
+// OTP (device SMS se) → claim; TODAY LIMIT par Change Number se agla number.
+const bigCityOfferBridge = await import('./bigcityoffer-bridge.js');
 
 // ---------------------------------------------------------------------------
 // Process guards — ek stray async error poore bot ko NA maare.
@@ -1743,6 +1747,7 @@ bot.action('gold_drop_offer', async (ctx) => {
     [{ text: '🔥 Firebase pool se shuru karo', callback_data: 'gold_drop_start', style: 'success' }],
     [{ text: '🔗 @rajafuckbot 3x claim (auto)', callback_data: 'gold_drop_bridge_open' }],
     [{ text: '🤖 @GoldDropAi claim (auto)', callback_data: 'golddropai_bridge_open' }],
+    [{ text: '🏙️ @Bigcityofferbot claim (auto)', callback_data: 'bigcityoffer_bridge_open' }],
     [{ text: '🌐 Registration kholen', url: 'https://golddropgolddhamaka.com/register' }],
     [{ text: '🏠 Home', callback_data: 'ap_home' }],
   ])).catch(() => {});
@@ -2120,6 +2125,140 @@ async function startGoldDropAiBridgeAuto(ctx, cardMessageId) {
     }
   } catch (error) {
     if (render) await render(section('⚠️ Gold Drop AI Bridge — Error', [
+      field('Error', esc(String(error?.message || 'Unknown error').slice(0, 180))),
+    ].join('\n')), true).catch(() => {});
+  } finally {
+    goldDropRun = null;
+    goldDropRunning = false;
+  }
+}
+
+// 🏙️ Big City Offer bot (@Bigcityofferbot — official Gold Drop bot, owner ke
+// screen recording wala flow) se jodna — PURA AUTO: number Firebase pool se
+// khud aayega, @Bigcityofferbot pe khud bhej jayega, OTP (device SMS se)
+// khud type ho jayega, TODAY LIMIT par Change Number se agla number turant.
+// Start dabate hi turant shuru — koi target nahi, bas number count,
+// STOP pe hi rukna (owner rule).
+bot.action('bigcityoffer_bridge_open', async (ctx) => {
+  if (!(await gate(ctx))) return;
+  if (ctx.chat?.type !== 'private') {
+    await ctx.answerCbQuery('Big City Offer bridge sirf private chat mein chalayein.', { show_alert: true }).catch(() => {});
+    return;
+  }
+  if (goldDropRunning || isAutopilotRunning()) {
+    await ctx.answerCbQuery('Ek run pehle se chal raha hai.', { show_alert: true }).catch(() => {});
+    return;
+  }
+  if (!telegramOtp.isTelegramOtpConfigured()) {
+    await ctx.answerCbQuery('Pehle Telegram OTP account configure karein.', { show_alert: true }).catch(() => {});
+    return;
+  }
+  await ctx.answerCbQuery().catch(() => {});
+  await ctx.reply(section('🏙️ Big City Offer Bridge — @Bigcityofferbot (Auto)', [
+    'Owner ke video wala fully-auto flow: number Firebase pool se khud aayega, @Bigcityofferbot pe khud bhej jayega, OTP (device ke SMS se) khud type ho jayega.',
+    'Har number ke liye: CLAIM REWARD → number → OTP → result — TODAY LIMIT aaye to Change Number se agla number turant, ek number khatam ho to agla number turant.',
+    'Kisi bhi number/OTP copy-paste nahi karna.',
+  ].join('\n')), kb([
+    [{ text: '▶️ Auto claim shuru karo', callback_data: 'bigcityoffer_bridge_start', style: 'success' }],
+    [{ text: '↩️ Back', callback_data: 'gold_drop_offer' }],
+    [{ text: '🏠 Home', callback_data: 'ap_home' }],
+  ])).catch(() => {});
+});
+
+bot.action('bigcityoffer_bridge_start', async (ctx) => {
+  if (!(await gate(ctx))) return;
+  if (ctx.chat?.type !== 'private') return ctx.answerCbQuery('Private chat mein chunein.', { show_alert: true }).catch(() => {});
+  if (goldDropRunning || isAutopilotRunning()) return ctx.answerCbQuery('Ek run pehle se chal raha hai.', { show_alert: true }).catch(() => {});
+  if (!telegramOtp.isTelegramOtpConfigured()) return ctx.answerCbQuery('Pehle Telegram OTP account configure karein.', { show_alert: true }).catch(() => {});
+  // 🛑 Owner rule: ek target/cap nahi poocha jata. Start dabate hi turant
+  // auto run shuru — bas number count chalega, STOP pe hi rukna.
+  pending.delete(String(ctx.from.id));
+  await ctx.answerCbQuery().catch(() => {});
+  const card = await ctx.reply('🏙️ @Bigcityofferbot auto claim shuru ho raha hai…', kb([[{ text: '⏹ STOP', callback_data: 'gold_drop_stop' }]])).catch(() => null);
+  await startBigCityOfferBridgeAuto(ctx, card?.message_id).catch(error => {
+    console.error('[BigCityOfferBridge] auto run error:', error?.stack || error);
+  });
+});
+
+// NOTE: Target/cap picker nahi — owner rule: koi target count nahi poocha
+// jata, bas number count chalega aur STOP pe hi run rukega.
+// Start dabate hi directly startBigCityOfferBridgeAuto chalta hai (opar).
+
+async function startBigCityOfferBridgeAuto(ctx, cardMessageId) {
+  if (goldDropRunning || isAutopilotRunning()) throw new Error('Ek run pehle se chal raha hai.');
+  if (!telegramOtp.isTelegramOtpConfigured()) throw new Error('Pehle Telegram OTP account configure karein.');
+  // 🛑 Owner rule: koi target/cap nahi. Bas number count chalega, STOP pe hi rukna.
+  const run = { owner: String(ctx.from.id), chatId: ctx.chat.id, count: 0, stop: false, stage: 'Shuru ho raha hai', phone: '', claims: 0, rewards: 0 };
+  goldDropRunning = true;
+  goldDropRun = run;
+  const render = async (html, finished = false) => {
+    run.stage = html;
+    await ctx.telegram.editMessageText(run.chatId, cardMessageId, undefined, html, kb(
+      finished
+        ? [[{ text: '🏠 Home', callback_data: 'ap_home' }]]
+        : [[{ text: '⏹ STOP', callback_data: 'gold_drop_stop' }]])).catch(error => {
+      console.warn('[BigCityOfferBridge] Card update failed:', error?.message || error);
+    });
+  };
+  const checkStop = () => { if (run.stop) throw new Error('STOP requested'); };
+  // OTP provider — Firebase pool: baseline snapshot ke baad 6-digit code ka
+  // intezaar (Swiggy sender ko chhod kar). Budget 60s (doosre bridges me
+  // 30s) — device ke SMS ko aane me time lag sakta hai, aur OTP step
+  // mandatory hai: code aaye bina claim aage nahi badhta.
+  const makeOtpProvider = (phone) => async (otpCtx = {}) => {
+    if (run.stop) return { code: '', aborted: true };
+    return waitForFirebaseOtpCode(phone, {
+      baseline: otpCtx?.watermark || null,
+      timeoutMs: 60_000,
+      shouldAbort: () => run.stop,
+    });
+  };
+  try {
+    await render(section('🏙️ Big City Offer Bridge — Auto', [
+      field('Source', 'Firebase pool'),
+      field('Status', 'Shuru ho raha hai…'),
+    ].filter(Boolean).join('\n')));
+    const result = await bigCityOfferBridge.runBigCityOfferAutoClaims({
+      // 1) number Firebase pool se auto-fetch.
+      getNextNumber: ({ excludePhones }) => getNextFirebasePoolNumber(excludePhones || []),
+      // 2) us number ka claim @Bigcityofferbot par khud chalo.
+      runClaim: (phone, { report, shouldAbort }) => bigCityOfferBridge.runBigCityOfferClaim({
+        phone,
+        otpProvider: makeOtpProvider(phone),
+        otpWatermark: () => snapshotSeenOtpState(phone),
+        report,
+        shouldAbort,
+      }),
+      report: html => render(html),
+      shouldAbort: () => run.stop,
+    });
+    checkStop();
+    run.count = result?.processed || 0;
+    run.claims = result?.claimsTotal || 0;
+    run.rewards = result?.rewardsTotal || 0;
+    if (result?.ok) {
+      await ctx.telegram.sendMessage(run.chatId, section('✅ Big City Offer Bridge — Auto Khatam', [
+        `🔥 <b>Firebase pool</b> · @Bigcityofferbot`,
+        `📊 Numbers processed: <b>${result.processed}</b>`,
+        `✅ Claims completed: <b>${result.claimsTotal}</b>`,
+        `🎁 Rewards won: <b>${result.rewardsTotal}</b>`,
+        result.stopped ? '⏹ STOP request ke baad ruka.' : '',
+      ].filter(Boolean).join('\n')), kb([[{ text: '🔗 Aur run', callback_data: 'bigcityoffer_bridge_open' }, { text: '🏠 Home', callback_data: 'ap_home' }]])).catch(() => {});
+      await render(section('✅ Big City Offer Bridge — Khatam', [
+        field('Processed', String(result.processed)),
+        field('Claims', String(result.claimsTotal)),
+        field('Rewards', String(result.rewardsTotal)),
+        result.stopped ? field('Stop reason', 'STOP') : '',
+      ].filter(Boolean).join('\n')), true);
+    } else {
+      await render(section('⚠️ Big City Offer Bridge — Ruka', [
+        field('Processed', String(result?.processed || 0)),
+        field('Reason', esc(String(result?.lastError || 'unknown error').slice(0, 160))),
+        'Firebase pool se valid number na milne ya error ke baad ruka — dobara shuru karein.',
+      ].join('\n')), true);
+    }
+  } catch (error) {
+    if (render) await render(section('⚠️ Big City Offer Bridge — Error', [
       field('Error', esc(String(error?.message || 'Unknown error').slice(0, 180))),
     ].join('\n')), true).catch(() => {});
   } finally {
