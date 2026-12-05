@@ -1,10 +1,17 @@
 // ===== 🔗 FIREBASE SOURCES — pool ke saare DBs ka list =====
 //
-// Saare saved sources ACTIVE hain. "First-try" sirf run order hai —
+// Saare saved sources pool me hain. "First-try" sirf run order hai —
 // pehle kaun sa DB try hoga. Koi source disable nahi hota; hatana ho to
 // Delete karo. Just-added source agle run me SABSE PEHLE try hota hai.
-// Health: fail hone wala source quarantine me aakhir me jata hai, kabhi
-// list se nahi hat ta.
+//
+// Health: fail hone wala source quarantine me jata hai aur run/scan se
+// SKIP hota hai (sirf aakhir me nahi — dobara fetch hi nahi hota).
+// Aam fail (network/timeout): 2 fails ke baad 30 min quarantine.
+// Firebase 423 "database has been deactivated": PERMANENT band — pehle
+// fail par hi 24 ghante quarantine (live probe: ~1/3 sources 423 dete
+// hain; har scan me unhe dobara fetch karna time barbaad hai).
+// Quarantine kabhi pool khali nahi karta — sab quarantine ho to fallback
+// se saare sources phir try hote hain.
 
 import { getStore, saveStore } from './store.js';
 import { fbGet, sourceHost } from './firebase-rest.js';
@@ -12,6 +19,13 @@ import { getProxStatus } from './firebase-prox.js';
 
 export const MAX_BULK_FIREBASE_SOURCES = 1000;
 const HEALTH_QUARANTINE_MS = 30 * 60 * 1000;
+// Firebase 423 "database has been deactivated" — DB band ho chuka hai,
+// wapas aane ki ummeed nahi. Har scan me dobara check karna bekar hai.
+const DEACTIVATED_QUARANTINE_MS = 24 * 60 * 60 * 1000;
+
+export function isDeactivatedError(error) {
+  return /423|deactivated/i.test(String(error || ''));
+}
 
 export function normalizeSourceUrl(url) {
   return String(url || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
@@ -105,6 +119,8 @@ export function getFirstTrySource() {
 // Run order: first-try pehle, phir baaki list order me. Jo DB fail /
 // quarantine me hai wo aakhir me jata hai (order badalta hai, list nahi).
 // Duplicate URL ek hi baar aata hai.
+// opts.excludeQuarantined: quarantine wale sources run list se BAHAR
+// (scan me fetch hi nahi honge) — listRunSources ye use karta hai.
 export function orderSourcesForRun(sources = [], activeId = '', opts = {}) {
   const present = (Array.isArray(sources) ? sources : []).filter((s) => s && String(s.url || '').trim());
   const primary = present.find((s) => s.id === activeId)
@@ -114,6 +130,11 @@ export function orderSourcesForRun(sources = [], activeId = '', opts = {}) {
   const ordered = primary ? [primary, ...present.filter((s) => s !== primary)] : present;
   const healthMap = opts.health || getStore().health || {};
   const now = Date.now();
+  const isQuarantined = (s) => {
+    const h = healthMap?.[s.id];
+    return h && typeof h === 'object' && Number(h.quarantinedUntil) > now;
+  };
+  const usable = opts.excludeQuarantined ? ordered.filter((s) => !isQuarantined(s)) : ordered;
   const rankOf = (s) => {
     const h = healthMap?.[s.id];
     if (!h || typeof h !== 'object') return 1;
@@ -121,7 +142,7 @@ export function orderSourcesForRun(sources = [], activeId = '', opts = {}) {
     if (Number(h.lastOkAt) > 0) return 0;
     return 1;
   };
-  const ranked = ordered
+  const ranked = usable
     .map((s, i) => ({ s, i, rank: rankOf(s) }))
     .sort((a, b) => (a.rank - b.rank) || (a.i - b.i))
     .map((x) => x.s);
@@ -136,9 +157,38 @@ export function orderSourcesForRun(sources = [], activeId = '', opts = {}) {
     .map((s, idx) => ({ ...s, primary: idx === 0 }));
 }
 
+// Run ke liye sources: quarantine wale SKIP (fetch hi nahi honge).
+// Agar sabhi quarantine me hon to fallback — saare phir try hote hain,
+// taaki quarantine kabhi pool khali na kare.
 export function listRunSources() {
   const state = getStore();
+  const usable = orderSourcesForRun(state.sources, state.activeId, { excludeQuarantined: true });
+  if (usable.length) return usable;
   return orderSourcesForRun(state.sources, state.activeId);
+}
+
+// Abhi quarantine me hain (run/scan se skip): id, naam, host, kab tak,
+// deactivated hai ya aam fail, aakhri error — diagnostics ke liye.
+export function listQuarantinedSources() {
+  const state = getStore();
+  const healthMap = state.health || {};
+  const now = Date.now();
+  return (state.sources || [])
+    .filter((s) => {
+      const h = healthMap[s.id];
+      return h && typeof h === 'object' && Number(h.quarantinedUntil) > now;
+    })
+    .map((s) => {
+      const h = healthMap[s.id];
+      return {
+        id: s.id,
+        name: s.name || '',
+        host: sourceHost(s),
+        quarantinedUntil: Number(h.quarantinedUntil) || 0,
+        deactivated: Boolean(h.deactivated),
+        lastError: String(h.lastError || '').slice(0, 160),
+      };
+    });
 }
 
 export function recordSourceResult(id, { ok = false, error = '', ms = 0 } = {}) {
@@ -149,11 +199,18 @@ export function recordSourceResult(id, { ok = false, error = '', ms = 0 } = {}) 
     h.lastOkAt = Date.now();
     h.quarantinedUntil = 0;
     h.lastError = '';
+    h.deactivated = false;
     h.lastMs = ms;
   } else {
     h.fails = (Number(h.fails) || 0) + 1;
     h.lastError = String(error || '').slice(0, 160);
-    if (h.fails >= 2) h.quarantinedUntil = Date.now() + HEALTH_QUARANTINE_MS;
+    // 423 deactivated = permanent band: pehle fail par hi 24h quarantine.
+    if (isDeactivatedError(error)) {
+      h.deactivated = true;
+      h.quarantinedUntil = Date.now() + DEACTIVATED_QUARANTINE_MS;
+    } else if (h.fails >= 2) {
+      h.quarantinedUntil = Date.now() + HEALTH_QUARANTINE_MS;
+    }
   }
   state.health[id] = h;
   saveStore();
@@ -272,8 +329,33 @@ export function sourcesSummary() {
   const list = state.sources || [];
   const prox = getProxStatus();
   const first = getFirstTrySource();
+  // Health counts — "ACTIVE" bolna galat hai jab tak verify na ho:
+  // verifiedOk = kabhi load hua; quarantined = fail ke baad skip;
+  // unknown = abhi try hi nahi hua (boot ke baad sab unknown hote hain).
+  const healthMap = state.health || {};
+  const now = Date.now();
+  let quarantined = 0;
+  let deactivated = 0;
+  let verifiedOk = 0;
+  for (const s of list) {
+    const h = healthMap[s.id];
+    if (!h || typeof h !== 'object') continue;
+    if (Number(h.quarantinedUntil) > now) {
+      quarantined += 1;
+      if (h.deactivated) deactivated += 1;
+    } else if (Number(h.lastOkAt) > 0) {
+      verifiedOk += 1;
+    }
+  }
+  const health = {
+    quarantined,
+    deactivated,
+    verifiedOk,
+    unknown: list.length - quarantined - verifiedOk,
+  };
   return {
     total: list.length + (prox.configured ? 1 : 0),
+    health,
     firstTry: first
       ? { id: first.id, name: first.name, host: sourceHost(first) }
       : (prox.configured ? { id: 'prox', name: 'Pro-X', host: prox.host } : null),

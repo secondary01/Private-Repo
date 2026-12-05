@@ -31,11 +31,13 @@ if (!config.telegramSession) {
 
 const handle = createBot();
 
-// Boot par asli status — seed pool + Pro-X source (koi fake count nahi).
+// Boot par asli status — seed pool + Pro-X source (koi fake count nahi:
+// configured ≠ verified; health scan ke baad bhar ta hai).
 try {
   const sum = sourcesSummary();
   const prox = getProxStatus();
-  console.log(`[Boot] 📊 Firebase sources: ${sum.total} ACTIVE${sum.firstTry ? ` · first-try: ${sum.firstTry.host}` : ''}${prox.configured ? ` · Pro-X: ${prox.host} (${prox.node})` : ' · Pro-X: not configured (FIREBASE_DB_URL / FIREBASE_SERVICE_ACCOUNT_JSON)'}`);
+  const h = sum.health || {};
+  console.log(`[Boot] 📊 Firebase sources: ${sum.total} configured · ${h.verifiedOk || 0} verified-ok · ${h.quarantined || 0} quarantined (${h.deactivated || 0} deactivated) · ${h.unknown ?? sum.total} unknown${sum.firstTry ? ` · first-try: ${sum.firstTry.host}` : ''}${prox.configured ? ` · Pro-X: ${prox.host} (${prox.node})` : ' · Pro-X: not configured (FIREBASE_DB_URL / FIREBASE_SERVICE_ACCOUNT_JSON)'}`);
 } catch {}
 
 let stopping = false;

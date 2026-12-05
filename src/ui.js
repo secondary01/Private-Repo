@@ -135,10 +135,11 @@ export function hitsCard({ stats = {} } = {}) {
   ]);
 }
 
-export function diagCard({ telegram = {}, sourcesTotal = 0, firstTryHost = '', poolDiag = null, bridge = {}, stats = {}, logs = [] } = {}) {
+export function diagCard({ telegram = {}, sourcesTotal = 0, firstTryHost = '', health = null, poolDiag = null, bridge = {}, stats = {}, logs = [] } = {}) {
+  const fileOnlySession = Boolean(telegram.sessionPresent && telegram.sessionSource === 'file');
   const lines = [
-    field('👤 Telegram', telegram.configured ? `READY${telegram.me ? ` (${escapeHtml(telegram.me)})` : ''} · session: ${telegram.sessionSource || '?'}` : `SETUP PENDING (${(telegram.missing || []).join(', ')})`),
-    field('📊 Firebase sources', `${sourcesTotal} ACTIVE${firstTryHost ? ` · first-try: ${escapeHtml(firstTryHost)}` : ''}`),
+    field('👤 Telegram', telegram.configured ? `READY${telegram.me ? ` (${escapeHtml(telegram.me)})` : ''} · session: ${telegram.sessionSource || '?'}${fileOnlySession ? ' · ⚠️ file-only — redeploy par login ud jayega, env me daalo' : ''}` : `SETUP PENDING (${(telegram.missing || []).join(', ')})`),
+    field('📊 Firebase sources', `${healthLine(sourcesTotal, health)}${firstTryHost ? ` · first-try: ${escapeHtml(firstTryHost)}` : ''}`),
   ];
   if (poolDiag) {
     const rejects = Object.entries(poolDiag.rejectReasons || {}).filter(([, n]) => n > 0).map(([k, n]) => `${k}:${n}`).join(', ');
@@ -186,7 +187,8 @@ export function proxyCard() {
 
 export function telegramAccountCard({ status = {}, loginStage = '' } = {}) {
   const ready = Boolean(status.apiIdPresent && status.apiHashPresent && status.sessionPresent);
-  return section('👤 Telegram Account', [
+  const fileOnlySession = Boolean(status.sessionPresent && status.sessionSource === 'file');
+  const lines = [
     field('Status', status.loginInProgress ? '⏳ LOGIN CHAL RAHA' : (ready ? 'READY' : 'SETUP PENDING')),
     field('API ID', status.apiIdPresent ? '✅ saved' : '❌ missing'),
     field('API hash', status.apiHashPresent ? '✅ saved' : '❌ missing'),
@@ -196,8 +198,16 @@ export function telegramAccountCard({ status = {}, loginStage = '' } = {}) {
     loginStage ? field('Stage', loginStage) : '',
     status.lastError ? field('Last error', escapeHtml(status.lastError)) : '',
     '',
-    sub('Sirf spare account. Session chat me kabhi nahi dikhegi; API hash bhi kabhi display nahi hota.'),
-  ]);
+  ];
+  if (fileOnlySession) {
+    // BUG 1 ka asal kaaran: file-only session agle deploy/restart par
+    // mit jata hai — user ko yahin, har baar, yaad dilana zaroori hai.
+    lines.push('<b>⚠️ Session sirf file me hai — agle deploy/restart par login UD JAYEGA.</b>');
+    lines.push('Abhi "📋 Session env ke liye copy karo" dabao aur Railway → Variables me <code>TELEGRAM_SESSION</code> env var me paste karo, phir redeploy karo. Tabhi login bachega.');
+    lines.push('');
+  }
+  lines.push(sub('Sirf spare account. Session chat me kabhi nahi dikhegi; API hash bhi kabhi display nahi hota.'));
+  return section('👤 Telegram Account', lines);
 }
 
 export function telegramAccountKeyboard({ ready = false, sessionPresent = false } = {}) {
@@ -209,9 +219,25 @@ export function telegramAccountKeyboard({ ready = false, sessionPresent = false 
   return inlineKeyboard(rows);
 }
 
-export function sourcesCard({ sources = [], firstTryId = '', total = 0 } = {}) {
+// Source counts imaandari se: "ACTIVE" sirf tab jab verify hua ho.
+// Boot ke baad sab unknown hote hain — configured ≠ verified.
+function healthLine(total, health) {
+  if (!health || typeof health !== 'object') return `${total} configured`;
+  const v = Number(health.verifiedOk) || 0;
+  const q = Number(health.quarantined) || 0;
+  const d = Number(health.deactivated) || 0;
+  const u = Number(health.unknown) || 0;
+  if (!v && !q) return `${total} configured (abhi verify nahi hue)`;
+  const parts = [`${total} configured`];
+  if (v) parts.push(`${v} verified-ok`);
+  if (q) parts.push(`${q} quarantined${d ? ` (${d} deactivated)` : ''}`);
+  if (u) parts.push(`${u} unknown`);
+  return parts.join(' · ');
+}
+
+export function sourcesCard({ sources = [], firstTryId = '', total = 0, health = null } = {}) {
   const lines = [
-    field('Total sources', `${total} ACTIVE (saare ek saath pool me hain)`),
+    field('Total sources', healthLine(total, health)),
     firstTryId ? field('First-try', escapeHtml((sources.find((s) => s.id === firstTryId)?.name || ''))) : '',
     '',
   ];
@@ -303,9 +329,18 @@ export function numbersCard({ numbers = [], offset = 0, total = 0, freshCount = 
     lines.push(`${n.fresh ? '✅' : '♻️'} <code>${escapeHtml(n.phone)}</code> — ${escapeHtml(n.sourceName)}${n.status ? ` · ${escapeHtml(n.status)}` : ''}`);
   }
   if (!page.length) lines.push('Koi number nahi mila — pool khali hai ya sources fail ho rahe hain.');
-  const failed = (perSource || []).filter((p) => p.error);
-  if (failed.length) {
-    lines.push('', sub(`⚠️ ${failed.length} source(s) fail: ${escapeHtml(failed[0].host || failed[0].name || '')} — ${escapeHtml(String(failed[0].error || '').slice(0, 80))}`));
+  // Scan diagnostics: kitne skip (quarantined/deactivated) hue, kitne fail.
+  const skipped = (perSource || []).filter((p) => p.skipped).length;
+  const failed = (perSource || []).filter((p) => p.error && !p.skipped).length;
+  if (skipped || failed) {
+    const bits = [];
+    if (skipped) bits.push(`${skipped} skip (deactivated/quarantined — scan me fetch nahi hue)`);
+    if (failed) bits.push(`${failed} fail`);
+    lines.push('', sub(`⚠️ Scan: ${bits.join(' · ')}`));
+  }
+  const failedList = (perSource || []).filter((p) => p.error && !p.skipped);
+  if (failedList.length) {
+    lines.push('', sub(`⚠️ ${failedList.length} source(s) fail: ${escapeHtml(failedList[0].host || failedList[0].name || '')} — ${escapeHtml(String(failedList[0].error || '').slice(0, 80))}`));
   }
   return section('📱 All Numbers', lines);
 }

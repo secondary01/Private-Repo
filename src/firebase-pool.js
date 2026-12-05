@@ -5,13 +5,23 @@
 // Diagnostics: har load ke baad counts + reject wajah + unread phone-like
 // FIELD NAMES only — phone values kabhi log nahi hote.
 //
+// LIVE PROBE (2026-12-05, 100 sources): ~1/3 sources Firebase 423
+// "database has been deactivated" dete hain (permanent — 24h quarantine,
+// scan me skip). Sirf ~2% sources ke clients me phone fields hain
+// (mobNo/mobile/number — parser inhe padhta hai; koi entry sirf
+// msisdn/phoneNumber jaisi extra field nahi rakhti, isliye parser
+// extension ki zaroorat nahi). Baaki devices sirf metadata hain —
+// 0 numbers = asli data, fake nahi. sms/user_data ke number SMS
+// counterparty/destination hain, device ka apna number nahi — pool
+// number ke liye use nahi hote.
+//
 // Pool cursor: run-scoped — saare run sources order me try hote hain.
 // Jis source se number mila, cursor wahin rukta hai (OTP polling usi
 // source se hoti hai). Sirf first-try source padhna purana bug tha —
 // yahan kabhi nahi hota.
 
 import { fbGet, sourceHost } from './firebase-rest.js';
-import { listRunSources, recordSourceResult } from './firebase-sources.js';
+import { listRunSources, recordSourceResult, listQuarantinedSources } from './firebase-sources.js';
 import { isPhoneUsed } from './store.js';
 import { normalizePoolPhone } from './phone-utils.js';
 import { proxRunSource, listProxPoolNumbers } from './firebase-prox.js';
@@ -394,7 +404,7 @@ export async function getNextNumber({ excludePhones = [], poolCursor = null, tim
       console.warn(`[GoldDrop] Pool ${label} fail: ${lastError.slice(0, 160)}`);
     }
   }
-  console.warn(`[GoldDrop] Pool scan khatam: ${tried} source(s) try kiye, koi usable number nahi mila.`);
+  console.warn(`[GoldDrop] Pool scan khatam: ${tried} source(s) try kiye, ${listQuarantinedSources().length} quarantined-skip, koi usable number nahi mila.`);
   if (!loadedAny && lastError) throw new Error(lastError);
   throw new Error('Firebase pool me koi fresh number nahi mila');
 }
@@ -474,7 +484,24 @@ async function mapLimit(items, limit, fn) {
 export async function listAllNumbers({ timeoutMs = 10_000, firstIds = [], shouldAbort = null, maxNumbers = 500, concurrency = 6 } = {}) {
   const cursor = createPoolCursor(null, { firstIds });
   const sources = cursor.sources;
-  const perSource = new Array(sources.length);
+  // Quarantine wale sources fetch HI nahi hote — perSource me skip entry
+  // (fetch kiye bina), taaki diagnostics me dikhe kitne skip hue.
+  const scannedIds = new Set(sources.map((s) => s.id));
+  const skippedEntries = listQuarantinedSources()
+    .filter((q) => !scannedIds.has(q.id))
+    .map((q) => ({
+      id: q.id,
+      name: q.name || q.host,
+      host: q.host,
+      fetched: 0,
+      parsed: 0,
+      skipped: true,
+      error: q.deactivated
+        ? 'quarantined — Firebase 423 deactivated'
+        : 'quarantined — fail ke baad skip',
+    }));
+  const perSource = new Array(sources.length + skippedEntries.length);
+  for (let i = 0; i < skippedEntries.length; i += 1) perSource[sources.length + i] = skippedEntries[i];
   const seen = new Set();
   const numbers = [];
   let lastError = '';
@@ -519,5 +546,7 @@ export async function listAllNumbers({ timeoutMs = 10_000, firstIds = [], should
     freshCount: shown.filter((n) => n.fresh).length,
     usedCount: shown.filter((n) => !n.fresh).length,
     truncated,
+    scanned: sources.length,
+    skipped: skippedEntries.length,
   };
 }

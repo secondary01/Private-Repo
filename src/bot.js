@@ -203,6 +203,7 @@ export function createBot() {
       telegram: tg,
       sourcesTotal: sum.total,
       firstTryHost: sum.firstTry?.host || '',
+      health: sum.health || null,
       poolDiag: getLastPoolDiagnostics(),
       bridge: bridgeStatus,
       stats: getStats(),
@@ -233,8 +234,9 @@ export function createBot() {
   const showSources = async (chatId, messageId = 0) => {
     const sources = listSources();
     const first = getFirstTrySource();
+    const sum = sourcesSummary();
     await editOrSend(chatId, messageId,
-      sourcesCard({ sources, firstTryId: first?.id || '', total: sources.length }),
+      sourcesCard({ sources, firstTryId: first?.id || '', total: sources.length, health: sum.health || null }),
       sourcesKeyboard({ sources, firstTryId: first?.id || '' }));
   };
 

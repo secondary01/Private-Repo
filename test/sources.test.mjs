@@ -13,6 +13,10 @@ import {
   orderSourcesForRun,
   listRunSources,
   normalizeSourceUrl,
+  recordSourceResult,
+  listQuarantinedSources,
+  sourcesSummary,
+  isDeactivatedError,
 } from '../src/firebase-sources.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'gd-sources-'));
@@ -92,4 +96,95 @@ test('setFirstTry + remove — aakhri source delete nahi hota', () => {
   const last = getStore().sources[0];
   const delLast = removeSource(last.id);
   assert.equal(delLast.ok, false, 'aakhri source delete nahi ho sakta');
+});
+
+// ===== BUG 2 — 423 quarantine + run-list skip (live probe 2026-12-05:
+// ~1/3 sources Firebase 423 deactivated; har scan me dobara fetch bekar) =====
+const DEACTIVATED_ERR = "Firebase 423: The Firebase database 'xxx-default-rtdb' has been deactivated.";
+
+let quarantineSeq = 0;
+function setupQuarantineSources() {
+  quarantineSeq += 1;
+  const tag = `q${quarantineSeq}`;
+  const r = addSourcesBulk(
+    `https://${tag}a-test-default-rtdb.firebaseio.com/\nhttps://${tag}b-test-default-rtdb.firebaseio.com/\nhttps://${tag}c-test-default-rtdb.firebaseio.com/`,
+  );
+  assert.equal(r.added.length, 3);
+  const ids = r.added.map((s) => s.id);
+  for (const id of ids) recordSourceResult(id, { ok: true }); // health reset
+  return ids;
+}
+
+test('isDeactivatedError — 423/deactivated pehchanta hai', () => {
+  assert.equal(isDeactivatedError(DEACTIVATED_ERR), true);
+  assert.equal(isDeactivatedError('Firebase 423'), true);
+  assert.equal(isDeactivatedError('network timeout'), false);
+  assert.equal(isDeactivatedError('Firebase 404'), false);
+  assert.equal(isDeactivatedError(''), false);
+});
+
+test('recordSourceResult — 423 pehle fail par hi 24h quarantine', () => {
+  const [id] = setupQuarantineSources();
+  const before = Date.now();
+  const h = recordSourceResult(id, { ok: false, error: DEACTIVATED_ERR });
+  assert.equal(h.deactivated, true, 'deactivated flag set');
+  assert.equal(h.fails, 1, 'pehla fail hi kaafi hai');
+  assert.ok(h.quarantinedUntil > before + 23 * 60 * 60 * 1000, 'kam se kam 23h quarantine');
+  assert.ok(h.quarantinedUntil <= Date.now() + 24 * 60 * 60 * 1000 + 5000, 'zyada se zyada 24h');
+});
+
+test('recordSourceResult — aam fail: 1 fail par no quarantine, 2 par 30 min', () => {
+  const [, id] = setupQuarantineSources();
+  const h1 = recordSourceResult(id, { ok: false, error: 'network timeout' });
+  assert.equal(h1.deactivated, false);
+  assert.equal(h1.quarantinedUntil, 0, 'pehle fail par quarantine nahi');
+  const before = Date.now();
+  const h2 = recordSourceResult(id, { ok: false, error: 'network timeout' });
+  assert.ok(h2.quarantinedUntil > before + 29 * 60 * 1000, 'doosre fail par ~30 min quarantine');
+  assert.ok(h2.quarantinedUntil <= Date.now() + 30 * 60 * 1000 + 5000);
+});
+
+test('recordSourceResult — ok se quarantine + deactivated clear hota hai', () => {
+  const [, , id] = setupQuarantineSources();
+  recordSourceResult(id, { ok: false, error: DEACTIVATED_ERR });
+  const h = recordSourceResult(id, { ok: true, ms: 12 });
+  assert.equal(h.quarantinedUntil, 0);
+  assert.equal(h.deactivated, false);
+  assert.equal(h.fails, 0);
+  assert.ok(h.lastOkAt > 0);
+});
+
+test('listRunSources — quarantine wale skip; sab quarantine ho to fallback', () => {
+  const ids = setupQuarantineSources();
+  // q1 ko 423 quarantine do — run list se gayab hona chahiye.
+  recordSourceResult(ids[0], { ok: false, error: DEACTIVATED_ERR });
+  const run = listRunSources().map((s) => s.id);
+  assert.ok(!run.includes(ids[0]), 'quarantined source run list me nahi');
+  assert.ok(run.includes(ids[1]) && run.includes(ids[2]), 'baaki sources run list me hain');
+  const q = listQuarantinedSources();
+  assert.ok(q.some((s) => s.id === ids[0] && s.deactivated === true), 'listQuarantinedSources me deactivated flag ke saath');
+  // Sabhi sources ko quarantine karo — fallback se saare phir milne chahiye.
+  const allIds = getStore().sources.map((s) => s.id);
+  for (const id of allIds) recordSourceResult(id, { ok: false, error: DEACTIVATED_ERR });
+  const fallback = listRunSources().map((s) => s.id);
+  assert.equal(fallback.length, allIds.length, 'sab quarantine ho to fallback: saare try hote hain');
+  assert.ok(allIds.every((id) => fallback.includes(id)));
+  // Cleanup: sab ok mark karo taaki baad ke tests clean rahen.
+  for (const id of allIds) recordSourceResult(id, { ok: true });
+});
+
+test('sourcesSummary — health counts imaandari se', () => {
+  const ids = setupQuarantineSources();
+  recordSourceResult(ids[0], { ok: false, error: DEACTIVATED_ERR });
+  recordSourceResult(ids[1], { ok: true, ms: 5 });
+  const sum = sourcesSummary();
+  assert.equal(sum.health.quarantined >= 1, true);
+  assert.equal(sum.health.deactivated >= 1, true);
+  assert.equal(sum.health.verifiedOk >= 1, true);
+  assert.equal(
+    sum.health.quarantined + sum.health.verifiedOk + sum.health.unknown,
+    getStore().sources.length,
+    'counts ka total sources ke barabar',
+  );
+  for (const id of ids) recordSourceResult(id, { ok: true });
 });
